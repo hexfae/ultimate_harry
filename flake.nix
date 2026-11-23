@@ -257,7 +257,7 @@
                   ExecStart = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/harry";
                   User = "harry";
                   Group = "harry";
-                  WorkingDirectory = /var/lib/harry;
+                  WorkingDirectory = "/var/lib/harry";
                   StateDirectory = "harry";
                   LogsDirectory = "harry";
                   Restart = "on-failure";
