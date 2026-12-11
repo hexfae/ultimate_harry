@@ -128,6 +128,9 @@
                 rustfmt = rustToolchain;
               };
               settings.check = true;
+              # a nightly bump or dependency update changes what these report
+              # without touching any .rs file
+              files = "\\.(rs|toml|lock)$";
             };
             clippy = {
               enable = true;
@@ -138,6 +141,7 @@
               settings.denyWarnings = true;
               # lint the test modules too, which a bare `cargo clippy` skips
               settings.extraArgs = "--all-targets";
+              files = "\\.(rs|toml|lock)$";
             };
             treefmt = {
               enable = true;
