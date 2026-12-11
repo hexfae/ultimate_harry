@@ -98,8 +98,7 @@ pub async fn view(ctx: Context<'_>) -> AppResult {
                 let model = voice
                     .model
                     .as_deref()
-                    .map(|model| format!(" [{model}]"))
-                    .unwrap_or_default();
+                    .map_or_default(|model| format!(" [{model}]"));
                 format!(
                     "{} {} - {} ({}){model}",
                     voice.emoji, voice.name, voice.description, voice.voice_id

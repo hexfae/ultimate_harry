@@ -9,6 +9,7 @@
 //! collector to answer it.
 
 use core::fmt::{self, Display, Formatter};
+use core::str::FromStr;
 use miette::{Diagnostic, SourceSpan};
 use poise::serenity_prelude::MessageId;
 use snafu::Snafu;
@@ -163,10 +164,10 @@ impl Display for InteractionKind {
     }
 }
 
-impl TryFrom<&str> for InteractionKind {
-    type Error = UnknownInteraction;
+impl FromStr for InteractionKind {
+    type Err = UnknownInteraction;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
             .find(|kind| kind.as_tag() == value)
@@ -186,7 +187,7 @@ impl Interaction {
                 .parse::<u64>()
                 .map_err(|_why| UnknownInteraction::stale(str_id))?,
         );
-        let kind = str_kind.try_into()?;
+        let kind = str_kind.parse()?;
         Ok(Self { id, kind })
     }
 
@@ -221,7 +222,7 @@ mod tests {
             "the Continue kind encodes as the cont tag"
         );
         assert_eq!(
-            InteractionKind::try_from("cont").ok(),
+            "cont".parse::<InteractionKind>().ok(),
             Some(InteractionKind::Continue),
             "the cont tag decodes back to Continue"
         );
@@ -233,7 +234,7 @@ mod tests {
         for kind in InteractionKind::ALL {
             let tag = kind.as_tag();
             assert_eq!(tag.len(), 4, "tag {tag:?} must be exactly 4 characters");
-            let reparsed = InteractionKind::try_from(tag).ok();
+            let reparsed = tag.parse::<InteractionKind>().ok();
             assert_eq!(
                 reparsed,
                 Some(kind),

@@ -538,6 +538,7 @@ mod tests {
     use crate::llm::{LlmManager, ModelSettings};
     use crate::models::history::History;
     use crate::models::message::{AttachmentMode, Message};
+    use core::future::ready;
     use core::time::Duration;
     use nonempty::NonEmpty;
     use reqwest::StatusCode;
@@ -604,16 +605,18 @@ mod tests {
             MessageId::new(1)
         }
 
-        async fn prepare(&mut self) -> AppResult<(LlmManager, Vec<Message>, AttachmentMode)> {
-            Ok((
+        fn prepare(
+            &mut self,
+        ) -> impl Future<Output = AppResult<(LlmManager, Vec<Message>, AttachmentMode)>> {
+            ready(Ok((
                 LlmManager::new(ModelSettings::default()),
                 Vec::new(),
                 AttachmentMode::default(),
-            ))
+            )))
         }
 
-        async fn placeholder(&mut self, _elapsed: Duration) -> AppResult {
-            Ok(())
+        fn placeholder(&mut self, _elapsed: Duration) -> impl Future<Output = AppResult> {
+            ready(Ok(()))
         }
 
         fn history(&mut self) -> &mut History {
@@ -633,14 +636,18 @@ mod tests {
             self.keep_on_failure
         }
 
-        async fn persist(&mut self, counts: (u32, u32), complete: bool) -> AppResult {
+        fn persist(
+            &mut self,
+            counts: (u32, u32),
+            complete: bool,
+        ) -> impl Future<Output = AppResult> {
             self.records.persisted = Some((counts, complete));
-            Ok(())
+            ready(Ok(()))
         }
 
-        async fn render_and_edit(&mut self) -> AppResult {
+        fn render_and_edit(&mut self) -> impl Future<Output = AppResult> {
             self.records.rendered = self.records.rendered.saturating_add(1);
-            Ok(())
+            ready(Ok(()))
         }
     }
 

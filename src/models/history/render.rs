@@ -1052,14 +1052,11 @@ mod tests {
             .collect();
         voices.insert(1, palette_voice("dubblett", "id-0"));
         let options = serde_json::to_value(super::voice_options(&voices)).unwrap_or_default();
-        let values: Vec<&str> = options
-            .as_array()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|option| option.get("value").and_then(serde_json::Value::as_str))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let values: Vec<&str> = options.as_array().map_or_default(|list| {
+            list.iter()
+                .filter_map(|option| option.get("value").and_then(serde_json::Value::as_str))
+                .collect()
+        });
         assert_eq!(values.len(), MAX_RESULTS, "the dropdown is capped");
         let mut unique = values.clone();
         unique.sort_unstable();

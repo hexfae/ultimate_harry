@@ -681,8 +681,7 @@ fn rejected_model(message: &str) -> String {
         return String::new();
     };
     rest.split_once(':')
-        .map(|(model, _)| model.trim().to_owned())
-        .unwrap_or_default()
+        .map_or_default(|(model, _)| model.trim().to_owned())
 }
 
 /// Reads a provider rejection out of a failed reply stream, so a pin that
@@ -973,9 +972,8 @@ mod tests {
     #[test]
     fn model_context_length_reads_the_catalog() {
         let json = r#"{"data":[{"id":"vendor/big","context_length":64000},{"id":"vendor/bare"}]}"#;
-        let catalog = serde_json::from_str::<ModelsResponse>(json)
-            .map(|parsed| parsed.data)
-            .unwrap_or_default();
+        let catalog =
+            serde_json::from_str::<ModelsResponse>(json).map_or_default(|parsed| parsed.data);
         assert_eq!(
             model_context_length(&catalog, "vendor/big"),
             Some(64_000),
@@ -1278,8 +1276,7 @@ mod tests {
     fn cached_endpoints_serves_a_fresh_listing_per_model() {
         let json = r#"{"data":{"endpoints":[{"tag":"baidu/fp8","provider_name":"Baidu"}]}}"#;
         let endpoints = serde_json::from_str::<EndpointsResponse>(json)
-            .map(|listing| listing.data.endpoints)
-            .unwrap_or_default();
+            .map_or_default(|listing| listing.data.endpoints);
         assert_eq!(endpoints.len(), 1, "the fixture listing parses");
         let now = Instant::now();
         let slot = Mutex::new(HashMap::from([(

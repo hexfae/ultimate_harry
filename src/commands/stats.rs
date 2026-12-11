@@ -309,14 +309,14 @@ mod tests {
     /// Without any characters there are no per-user stats to aggregate.
     #[test]
     fn aggregate_user_stats_is_empty_without_characters() {
-        assert!(aggregate_user_stats(&[]).is_empty());
+        assert_eq!(aggregate_user_stats(&[]), Vec::<UserStats>::new());
     }
 
     /// A character nobody has talked to contributes no per-user stats.
     #[test]
     fn aggregate_user_stats_ignores_characters_with_no_user_data() {
         let characters = [character_with_users("Harry", "🎭", &[])];
-        assert!(aggregate_user_stats(&characters).is_empty());
+        assert_eq!(aggregate_user_stats(&characters), Vec::<UserStats>::new());
     }
 
     /// Each user's conversations are summed across every character, ranked by

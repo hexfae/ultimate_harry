@@ -146,9 +146,7 @@ impl AppError {
     /// so it can be shown to a user as a clean error notice.
     #[must_use]
     pub fn user_message(&self) -> String {
-        let help = Diagnostic::help(self)
-            .map(|help| format!("\n-# {help}"))
-            .unwrap_or_default();
+        let help = Diagnostic::help(self).map_or_default(|help| format!("\n-# {help}"));
         let retry = if self.retryable() {
             "\n-# Du kan försöka igen."
         } else {
@@ -302,7 +300,7 @@ mod tests {
             "a command-registration failure is a permanent misconfiguration"
         );
 
-        let unknown = InteractionKind::try_from("zzzz").err();
+        let unknown = "zzzz".parse::<InteractionKind>().err();
         assert!(unknown.is_some(), "an unknown tag yields the error we need");
         let Some(source) = unknown else { return };
         let stale = AppError::UnknownInteraction { source };
