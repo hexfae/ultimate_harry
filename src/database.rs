@@ -138,6 +138,18 @@ impl Database {
     }
 }
 
+/// Removes a temporary test database's directory, so test runs do not pile up
+/// directories under the system temp dir.
+#[cfg(test)]
+impl Drop for Database {
+    fn drop(&mut self) {
+        use std::{env, fs};
+        if self.root.starts_with(env::temp_dir()) {
+            drop(fs::remove_dir_all(&self.root));
+        }
+    }
+}
+
 /// All errors that can happen when interacting with the database.
 #[derive(Debug, Snafu, Diagnostic)]
 pub enum DatabaseError {
