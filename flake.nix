@@ -92,6 +92,8 @@
             ];
           };
 
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
           # the loom hook's entry, for the same reason as the one above: a
           # commit hook inherits whatever the committer's shell has, which need
           # not carry this flake's toolchain, and git-hooks.nix rewrites a bare
@@ -112,9 +114,10 @@
         {
           formatter = pkgs.nixfmt-tree.override { nixfmtPackage = pkgs.nixfmt; };
 
-          # the git hooks still run on commit; only the `nix flake check`
-          # derivation is off, since clippy cannot reach the network in the
-          # sandbox to fetch this crate's git dependencies
+          # the git hooks still run on commit. only the `nix flake check`
+          # derivation is off, since its clippy cannot reach the network in the
+          # sandbox to fetch this crate's git dependencies. checks.clippy runs
+          # clippy there instead, on the dependencies crane vendors
           pre-commit.check.enable = false;
 
           pre-commit.settings.hooks = {
@@ -214,8 +217,25 @@
             };
           };
 
-          packages.default = craneLib.buildPackage commonArgs;
-          checks.fmt = craneLib.cargoFmt { inherit (commonArgs) src; };
+          packages.default = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              # checks.test runs them, and compiling the test harness would double every rebuild
+              doCheck = false;
+            }
+          );
+          checks = {
+            fmt = craneLib.cargoFmt { inherit (commonArgs) src; };
+            test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+            clippy = craneLib.cargoClippy (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+              }
+            );
+          };
           devShells.default = pkgs.mkShell {
             inherit (commonArgs) buildInputs nativeBuildInputs;
             inputsFrom = [ config.pre-commit.devShell ];
