@@ -57,12 +57,17 @@ pub type ApplicationContext<'a> = poise::ApplicationContext<'a, AppState, AppErr
 const INTENTS: GatewayIntents =
     GatewayIntents::non_privileged().union(GatewayIntents::MESSAGE_CONTENT);
 
+/// Runs the bot until it is asked to shut down.
+///
+/// Exempt from mutation testing: it connects to Discord, so no unit test can call it.
+#[mutants::skip]
 #[tokio::main]
 async fn main() -> Result<()> {
     aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_why| RustlsError)?;
     tracing_init();
+    http::check().context(HttpSnafu)?;
 
     let token_path = var("TOKEN_FILE").unwrap_or_else(|_| "token".to_owned());
     let token_string = read_to_string(token_path).context(TokenPathSnafu)?;
@@ -156,6 +161,18 @@ async fn wait_for_shutdown() {
 #[snafu(display("Failed to install `aws-lc-rs` as the default Rustls provider"))]
 #[diagnostic(code(main::rustls))]
 struct RustlsError;
+
+/// Building the shared HTTP client failed.
+#[derive(Debug, Snafu, Diagnostic)]
+#[snafu(display("Could not build the HTTP client: {source}"))]
+#[diagnostic(
+    help("Make sure the system has CA certificates installed"),
+    code(main::http)
+)]
+struct HttpError {
+    /// The source of the error.
+    source: &'static reqwest::Error,
+}
 
 /// All errors that can happen when reading the bot's Discord token.
 #[derive(Debug, Snafu, Diagnostic)]

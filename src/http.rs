@@ -17,18 +17,47 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// no call may hang indefinitely.
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(2);
 
-/// The shared client every REST call goes through.
-static HTTP: LazyLock<Client> = LazyLock::new(|| {
+/// The shared client every REST call goes through, or why it could not be built.
+static HTTP: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .build()
-        // building only fails if the TLS backend cannot be initialised; a
-        // timeout-less client still beats no client at all
-        .unwrap_or_else(|_| Client::new())
 });
 
+/// Builds the shared HTTP client, so that a failure, such as a system without CA
+/// certificates, stops the bot at startup instead of at the first request.
+///
+/// Exempt from mutation testing: building only fails on a broken system, so no
+/// unit test can tell its result from `Ok`.
+#[mutants::skip]
+pub fn check() -> Result<(), &'static reqwest::Error> {
+    HTTP.as_ref().map(|_client| ())
+}
+
 /// Returns the shared HTTP client.
+///
+/// # Panics
+///
+/// Panics when the client could not be built, which [`check`] rules out at startup.
+#[expect(
+    clippy::expect_used,
+    reason = "main exits when check fails, so the client is always built here"
+)]
 pub fn http() -> &'static Client {
-    &HTTP
+    HTTP.as_ref()
+        .expect("the HTTP client is checked at startup")
+}
+
+/// Tests for the shared client.
+#[cfg(test)]
+mod tests {
+    use super::http;
+    use core::ptr;
+
+    /// Every call returns the one configured client, with its timeouts and pool.
+    #[test]
+    fn the_client_is_shared() {
+        assert!(ptr::eq(http(), http()), "the same client is returned");
+    }
 }
