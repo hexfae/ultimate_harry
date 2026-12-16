@@ -14,6 +14,7 @@ use poise::{
     serenity_prelude::{Attachment, CreateAttachment},
 };
 use snafu::ResultExt as _;
+use tracing::info;
 
 /// Dubbar ett ljud eller en video med en vald röst.
 #[poise::command(
@@ -49,9 +50,11 @@ pub async fn dub(
     let dubbed = dub::dub(&manager, &source, &voice.voice_id, size_limit).await?;
 
     let filename = media_filename(&voice.name, &read_aloud::requested_now(), dubbed.extension);
+    let bytes = dubbed.media.len();
     let attachment = CreateAttachment::bytes(dubbed.media, filename);
     ctx.send(CreateReply::default().attachment(attachment))
         .await
         .context(SendMessageSnafu)?;
+    info!(format = dubbed.extension, bytes, "dubbed a file");
     Ok(())
 }
