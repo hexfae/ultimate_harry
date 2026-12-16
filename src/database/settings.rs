@@ -48,24 +48,12 @@ impl Database {
     }
 
     /// Returns the global model settings with the character's per-character
-    /// overrides (model, provider, and temperature) applied on top, if it has any.
-    ///
-    /// A global provider pin is only inherited when the character runs the global
-    /// model, since a pin names one endpoint of one model and would fail every
-    /// request against any other.
+    /// overrides (model and temperature) applied on top, if it has any.
     pub async fn resolved_model_settings(&self, character: &Character) -> ModelSettings {
         let mut settings = self.model_settings().await;
         if let Some(overrides) = character.model_settings() {
-            let global_model = settings.model.clone();
             if let Some(model) = overrides.model.clone() {
-                let runs_global_model = model == global_model;
                 settings.model = model;
-                if !runs_global_model {
-                    settings.provider = None;
-                }
-            }
-            if let Some(provider) = overrides.provider.clone() {
-                settings.provider = Some(provider);
             }
             if let Some(temperature) = overrides.temperature {
                 settings.temperature = temperature;

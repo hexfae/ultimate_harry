@@ -14,7 +14,6 @@ limit)
 - Multiple users in a conversation
 - Multiple characters in a conversation
 - Model support from OpenRouter
-- Optional per-model provider pinning, to force a specific OpenRouter endpoint
 - TTS via ElevenLabs V4 API (V2 opt-in per voice)
 - Automatically adds ElevenLabs audio tags (e.g. `[laughs]`, `[angry]`)
 - Dubbing audio and video into another voice, via ElevenLabs Voice Changer V2
@@ -51,26 +50,16 @@ through `/modell`.
 
 ## Usage
 
-Configure text model, its OpenRouter provider, OpenRouter API key, temperature,
-vision model, and audio model globally with `/modell`. Configure model, provider,
-and temperature per character with `/gubbe modell` (pass `återställ` to drop the
-character's own settings and fall back to the global ones). Configure ElevenLabs
-API key, global default voice, global default ElevenLabs model (Eleven v4), and
-the audio tag model with `/tal`.
+Configure text model, OpenRouter API key, temperature, vision model, and audio
+model globally with `/modell`. Configure model and temperature per character with
+`/gubbe modell` (pass `återställ` to drop the character's own settings and fall
+back to the global ones). Configure ElevenLabs API key, global default voice,
+global default ElevenLabs model (Eleven v4), and the audio tag model with `/tal`.
 
-Optional settings are removed by passing `ingen` as their value: the provider,
-vision model, and audio model in `/modell`, the model and provider in `/gubbe
-modell`, the default voice and tag model in `/tal`, and a character's voice and
-color in `/gubbe röst` and `/gubbe färg`.
-
-The provider is optional. Left unset, OpenRouter load balances the model across
-every provider serving it. Setting one pins the bot to that single endpoint
-(e.g. `baidu/fp8`), so the request fails outright when that endpoint is down
-rather than going somewhere else. A provider belongs to one model, so switching
-models drops a pin the new model does not offer, and a character on its own model
-does not inherit the global pin. When a pinned provider stops serving the model,
-the reply fails with an error naming the providers that do serve it, so you can
-switch with `/modell` without leaving the channel.
+Optional settings are removed by passing `ingen` as their value: the vision
+model and audio model in `/modell`, the model in `/gubbe modell`, the default
+voice and tag model in `/tal`, and a character's voice and color in `/gubbe
+röst` and `/gubbe färg`.
 
 Create, view, and delete voices with `/röst {skapa,visa,döda}` (create them on
 the ElevenLabs website first). Set a character's default voice with `/gubbe

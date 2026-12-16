@@ -9,7 +9,6 @@ use miette::Diagnostic;
 use rig::{
     agent::{AgentBuilder, StreamingResult},
     http_client::Error as RigError,
-    json_utils::merge,
     message::Message,
     providers::openrouter::{Client, CompletionModel},
     streaming::StreamingChat as _,
@@ -17,10 +16,7 @@ use rig::{
 use snafu::{ResultExt as _, Snafu};
 
 use completions::fields_insert_reasoning_off;
-pub use completions::{
-    VoiceChoice, fetch_audio_base64, matching_endpoints, matching_model_ids, model_catalog,
-    model_endpoints, pin_for_model, rejection_of,
-};
+pub use completions::{VoiceChoice, fetch_audio_base64, matching_model_ids, model_catalog};
 pub use settings::{CharacterModelSettings, ModelOverrides, ModelSettings};
 
 /// The closing instruction every reply request ends with, unless the caller
@@ -78,9 +74,6 @@ impl LlmManager {
         // and reserves that many output tokens against the balance.
         let mut params = serde_json::json!({ "max_tokens": MAX_TOKENS });
         fields_insert_reasoning_off(&mut params, self.reasoning_mandatory().await);
-        if let Some(provider) = &self.settings.provider {
-            params = merge(params, provider_params(provider));
-        }
         let agent = builder.additional_params(params).build();
 
         Ok(agent
@@ -90,20 +83,6 @@ impl LlmManager {
             )
             .await)
     }
-}
-
-/// The `provider` routing field pinning a request to `slug`.
-///
-/// A pin is a hard allowlist with fallbacks disabled, so a request either goes
-/// to the chosen endpoint or fails; `OpenRouter` would otherwise load balance
-/// across every provider serving the model.
-fn provider_params(slug: &str) -> serde_json::Value {
-    serde_json::json!({
-        "provider": {
-            "only": [slug],
-            "allow_fallbacks": false,
-        }
-    })
 }
 
 /// All errors that can happen when using the AI client.
@@ -140,18 +119,6 @@ pub enum LlmError {
         status: u16,
         /// The error message from the response body.
         message: String,
-    },
-    /// The pinned provider cannot serve the model, so the request was refused.
-    #[snafu(display("{model} går inte att nå via den låsta leverantören"))]
-    #[diagnostic(
-        help("Leverantörer som fungerar för modellen: {available}. Byt leverantör med /modell."),
-        code(llm::provider_rejected)
-    )]
-    ProviderRejected {
-        /// The model the request targeted.
-        model: String,
-        /// The provider slugs that do serve it, joined for display.
-        available: String,
     },
     /// Failed to describe an image with the vision model.
     #[snafu(display("Kunde inte beskriva bilden"))]
@@ -256,10 +223,7 @@ impl LlmError {
             Self::Http { status, .. } | Self::FetchAudioHttp { status } => {
                 *status >= 500 || matches!(status, 408 | 429)
             }
-            Self::BuildClient { .. }
-            | Self::NoVisionModel
-            | Self::NoAudioModel
-            | Self::ProviderRejected { .. } => false,
+            Self::BuildClient { .. } | Self::NoVisionModel | Self::NoAudioModel => false,
         }
     }
 }
@@ -267,25 +231,7 @@ impl LlmError {
 /// Tests for the error classification.
 #[cfg(test)]
 mod tests {
-    use super::{LlmError, provider_params};
-    use crate::error::AppError;
-
-    /// The streaming request's provider field is a hard pin: a single-entry
-    /// allowlist with fallbacks off, so the request either reaches the chosen
-    /// endpoint or fails rather than silently going elsewhere.
-    #[test]
-    fn provider_params_pins_the_request_to_one_endpoint() {
-        assert_eq!(
-            provider_params("baidu/fp8"),
-            serde_json::json!({
-                "provider": {
-                    "only": ["baidu/fp8"],
-                    "allow_fallbacks": false,
-                }
-            }),
-            "the pin is a single-provider allowlist with fallbacks disabled"
-        );
-    }
+    use super::LlmError;
 
     /// Missing-model misconfigurations are permanent, while empty-response
     /// failures are transient and may differ on retry.
@@ -359,38 +305,5 @@ mod tests {
                 "status {status} means the link is gone for good"
             );
         }
-    }
-
-    /// A rejected pin names the model and the slugs that would work, and offers
-    /// no retry hint, since retrying the same pin fails identically.
-    #[test]
-    fn a_rejected_pin_tells_the_user_which_providers_to_pick() {
-        let error = AppError::Llm {
-            source: LlmError::ProviderRejected {
-                model: "deepseek/deepseek-v4-pro-0813".to_owned(),
-                available: "baidu/fp8, novita/fp8".to_owned(),
-            },
-        };
-        assert!(
-            !error.retryable(),
-            "the same pin fails the same way, so retrying is pointless"
-        );
-        let message = error.user_message();
-        assert!(
-            message.contains("deepseek/deepseek-v4-pro-0813"),
-            "the rejected model is named: {message}"
-        );
-        assert!(
-            message.contains("baidu/fp8") && message.contains("novita/fp8"),
-            "the providers that do serve it are offered: {message}"
-        );
-        assert!(
-            message.contains("/modell"),
-            "the user is pointed at the command that changes the pin: {message}"
-        );
-        assert!(
-            !message.contains("Du kan försöka igen"),
-            "a rejected pin offers no retry hint: {message}"
-        );
     }
 }

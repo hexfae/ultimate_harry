@@ -13,9 +13,6 @@ use crate::tts::{DialogueTurn, VoiceEntry};
 use crate::util::report_error;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use core::time::Duration;
-use rig::agent::StreamingError;
-use rig::completion::CompletionError;
-use rig::http_client::Error as RigError;
 use rig::message::AudioMediaType;
 use serde::Deserialize;
 use snafu::{IntoError, OptionExt as _, ResultExt as _};
@@ -28,7 +25,7 @@ use super::{
     AddTagsSnafu, AssignVoicesSnafu, DescribeImageSnafu, EmptyDescriptionSnafu, EmptyTagsSnafu,
     EmptyTranscriptionSnafu, EmptyVoicesSnafu, FetchAudioHttpSnafu, FetchAudioSnafu, HttpSnafu,
     ListModelsSnafu, LlmError, LlmManager, NoAudioModelSnafu, NoVisionModelSnafu,
-    TranscribeAudioSnafu, settings::ModelSettings,
+    TranscribeAudioSnafu,
 };
 
 /// The `OpenRouter` endpoint listing every available model and its capabilities.
@@ -137,9 +134,9 @@ impl LlmManager {
     /// utility calls where thinking only adds latency; on models where
     /// reasoning cannot be turned off the parameter is left out instead.
     ///
-    /// A provider pin rides along only when the body targets the pinned model:
-    /// a slug names one endpoint of one model, so sending it with the vision,
-    /// audio, or tag model would ask for a provider that does not serve it.
+    /// Exempt from mutation testing: it is a live `OpenRouter` request, and the
+    /// fields and the error message it handles have their own tests.
+    #[mutants::skip]
     async fn chat_completion<E>(
         &self,
         mut body: serde_json::Value,
@@ -150,7 +147,6 @@ impl LlmManager {
     {
         fields_insert_reasoning_off(&mut body, self.reasoning_mandatory().await);
         fields_insert_max_tokens(&mut body);
-        fields_insert_provider(&mut body, &self.settings);
         let response = http()
             .post(CHAT_URL)
             .bearer_auth(&self.settings.api_key)
@@ -161,11 +157,6 @@ impl LlmManager {
         let status = response.status();
         if !status.is_success() {
             let error_body = response.text().await.unwrap_or_default();
-            // a rejected pin names the providers that would work, which is the
-            // only way out, so it gets its own error instead of a bare status
-            if let Some(error) = rejection_error(&error_body) {
-                return Err(error);
-            }
             return HttpSnafu {
                 status: status.as_u16(),
                 message: api_error_message(&error_body),
@@ -329,12 +320,11 @@ fn parse_dialogue_turns(content: &str) -> Option<Vec<DialogueTurn>> {
     }
 }
 
-/// How long a fetched catalog or endpoint list is served from its cache before
-/// it is fetched again.
+/// How long a fetched catalog is served from its cache before it is fetched
+/// again.
 ///
 /// Long enough that autocomplete is not a request per keystroke, short enough
-/// that a model released (or a provider added) while the bot runs shows up
-/// without a restart.
+/// that a model released while the bot runs shows up without a restart.
 const CACHE_LIFETIME: Duration = Duration::from_hours(1);
 
 /// A cached value and when it was fetched.
@@ -401,70 +391,6 @@ fn cached_catalog(
         .filter(|models| !models.is_empty())
 }
 
-/// Process-wide cache of model id to the provider slugs serving it, so a
-/// provider lookup costs at most one request per model per [`CACHE_LIFETIME`].
-/// A slug that goes stale in between is caught by the request failing, so
-/// caching beats re-fetching on every keystroke.
-static ENDPOINTS_CACHE: LazyLock<Mutex<HashMap<String, Fetched<Vec<EndpointEntry>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The provider slugs serving `model`, from the process-wide cache when fresh.
-///
-/// Backs the provider autocomplete and the check that drops a pin the new model
-/// does not offer. An unknown model yields no endpoints rather than an error, so
-/// a bad model id cannot wedge the `/modell` command.
-///
-/// Exempt from mutation testing: past the cache it is a live `OpenRouter`
-/// request, and the cache's expiry is [`Fetched::fresh`], which is tested.
-#[mutants::skip]
-pub async fn model_endpoints(model: &str) -> Vec<EndpointEntry> {
-    let now = Instant::now();
-    if let Some(cached) = cached_endpoints(&ENDPOINTS_CACHE, model, now) {
-        return cached;
-    }
-    let url = format!("{MODELS_URL}/{model}/endpoints");
-    let Ok(response) = http().get(url).send().await else {
-        return Vec::new();
-    };
-    if !response.status().is_success() {
-        return Vec::new();
-    }
-    let Ok(parsed) = response.json::<EndpointsResponse>().await else {
-        return Vec::new();
-    };
-    let endpoints = parsed.data.endpoints;
-    if let Ok(mut locked) = ENDPOINTS_CACHE.lock() {
-        locked.insert(model.to_owned(), Fetched::new(endpoints.clone(), now));
-    }
-    endpoints
-}
-
-/// The endpoints of `model` cached in `slot`, unless they are missing or stale
-/// at `now`.
-fn cached_endpoints(
-    slot: &Mutex<HashMap<String, Fetched<Vec<EndpointEntry>>>>,
-    model: &str,
-    now: Instant,
-) -> Option<Vec<EndpointEntry>> {
-    let locked = slot.lock().ok()?;
-    locked.get(model)?.fresh(now)
-}
-
-/// Drops a provider pin that `model` does not serve, so switching models never
-/// leaves a pin behind that would fail every request.
-///
-/// A pin is kept when the model still offers it, and cleared when it does not.
-/// A lookup that yields nothing (network failure, unknown model) also clears,
-/// since a pin that cannot be confirmed is not worth keeping.
-#[must_use]
-pub fn pin_for_model<'a>(pinned: Option<&'a str>, endpoints: &[EndpointEntry]) -> Option<&'a str> {
-    let slug = pinned?;
-    endpoints
-        .iter()
-        .any(|endpoint| endpoint.tag == slug)
-        .then_some(slug)
-}
-
 /// Process-wide cache of attachment URL to its base64 encoding, so a voice message is downloaded
 /// and encoded at most once rather than on every generation whose context still carries it.
 static AUDIO_CACHE: LazyLock<Mutex<HashMap<String, EncodedAudio>>> =
@@ -526,34 +452,6 @@ pub(super) fn fields_insert_reasoning_off(body: &mut serde_json::Value, mandator
 fn fields_insert_max_tokens(body: &mut serde_json::Value) {
     if let Some(fields) = body.as_object_mut() {
         fields.insert("max_tokens".to_owned(), serde_json::json!(MAX_TOKENS));
-    }
-}
-
-/// Adds the `provider` routing field pinning the request to the configured slug,
-/// but only when the body targets the pinned model.
-///
-/// The utility calls in this module run the vision, audio, and tag models, and a
-/// slug names one endpoint of one model, so sending the pin with any of them
-/// would ask `OpenRouter` for a provider that does not serve it.
-fn fields_insert_provider(body: &mut serde_json::Value, settings: &ModelSettings) {
-    let Some(provider) = settings.provider.as_deref() else {
-        return;
-    };
-    let targets_pinned_model = body
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|model| model == settings.model);
-    if !targets_pinned_model {
-        return;
-    }
-    if let Some(fields) = body.as_object_mut() {
-        fields.insert(
-            "provider".to_owned(),
-            serde_json::json!({
-                "only": [provider],
-                "allow_fallbacks": false,
-            }),
-        );
     }
 }
 
@@ -623,101 +521,7 @@ fn extract_description(response: &ChatResponse) -> Option<String> {
         .filter(|content| !content.is_empty())
 }
 
-/// An `OpenRouter` routing rejection: the request named a provider pin that
-/// cannot serve the model, and the providers that can are listed alongside.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ProviderRejection {
-    /// The model the request targeted.
-    pub model: String,
-    /// The provider slugs that do serve it, which the pin could be moved to.
-    pub available: Vec<String>,
-}
-
-/// Recognizes the provider-routing rejection `OpenRouter` returns for a pin it
-/// cannot satisfy, reading the model and the servable slugs out of the routing
-/// metadata it reports.
-///
-/// Returns `None` for any other failure, since a rejection is told apart by
-/// carrying routing metadata rather than by its status alone.
-pub fn provider_rejection(body: &str) -> Option<ProviderRejection> {
-    /// The envelope `OpenRouter` wraps an error response in.
-    #[derive(Deserialize)]
-    struct ErrorBody {
-        /// The error details.
-        error: ErrorDetail,
-    }
-    /// The details of an `OpenRouter` error.
-    #[derive(Deserialize)]
-    struct ErrorDetail {
-        /// The routing metadata naming the providers that were and were not allowed.
-        #[serde(default)]
-        metadata: Option<RoutingMetadata>,
-    }
-    /// The routing metadata of a rejected request.
-    #[derive(Deserialize)]
-    struct RoutingMetadata {
-        /// The providers that do serve the model.
-        #[serde(default)]
-        available_providers: Vec<String>,
-    }
-
-    let parsed = serde_json::from_str::<ErrorBody>(body).ok()?;
-    let available = parsed.error.metadata?.available_providers;
-    if available.is_empty() {
-        return None;
-    }
-    let model = rejected_model(&api_error_message(body));
-    Some(ProviderRejection { model, available })
-}
-
-/// Recovers the targeted model from the rejection message, which names it as
-/// "Providers serving <model>: <slugs>".
-///
-/// Falls back to an empty string, since the model is a nicety for the message
-/// and the available slugs are the part that lets the user fix the pin.
-fn rejected_model(message: &str) -> String {
-    const SERVING: &str = "Providers serving ";
-    let Some(rest) = message.split_once(SERVING).map(|(_, tail)| tail) else {
-        return String::new();
-    };
-    rest.split_once(':')
-        .map_or_default(|(model, _)| model.trim().to_owned())
-}
-
-/// Reads a provider rejection out of a failed reply stream, so a pin that
-/// `OpenRouter` refuses can be reported to the user with the slugs that would
-/// have worked instead of a generic failure.
-///
-/// Returns `None` unless the stream failed with a non-success HTTP response
-/// whose body is a routing rejection, leaving every other failure to the
-/// generic notice.
-pub fn rejection_of(error: &StreamingError) -> Option<ProviderRejection> {
-    let StreamingError::Completion(CompletionError::HttpError(http)) = error else {
-        return None;
-    };
-    let body = match http {
-        RigError::InvalidStatusCodeWithDetails { body, .. }
-        | RigError::InvalidStatusCodeWithMessage(_, body) => body.as_str(),
-        _ => return None,
-    };
-    provider_rejection(body)
-}
-
-/// Turns a failed `OpenRouter` response body into the provider error, for the
-/// utility calls that do not stream and read the body themselves.
-///
-/// Returns `None` for any other failure, which stays an
-/// [`LlmError::Http`] carrying the status and the API's own message.
-fn rejection_error(body: &str) -> Option<LlmError> {
-    let rejection = provider_rejection(body)?;
-    Some(LlmError::ProviderRejected {
-        model: rejection.model,
-        available: rejection.available.join(", "),
-    })
-}
-
-/// The most choices Discord shows in an autocomplete response, the cap on both
-/// the model-id and the provider-slug lists.
+/// The most choices Discord shows in an autocomplete response.
 const MAX_MODEL_CHOICES: usize = 25;
 
 /// Filters the catalog to the model ids matching `partial` (case-insensitive
@@ -746,32 +550,6 @@ pub fn matching_model_ids(
     ids.sort_unstable();
     ids.truncate(MAX_MODEL_CHOICES);
     ids
-}
-
-/// Filters `endpoints` to those whose slug or display name matches `partial`
-/// (case-insensitive substring), capped at Discord's autocomplete choice limit.
-///
-/// The provider a user wants is named either way round ("baidu" or "Baidu"), so
-/// both are matched, and an exact slug match sorts first so pinning a specific
-/// endpoint is one keystroke away.
-pub fn matching_endpoints(endpoints: &[EndpointEntry], partial: &str) -> Vec<EndpointEntry> {
-    let needle = partial.to_lowercase();
-    let mut matched = endpoints
-        .iter()
-        .filter(|endpoint| {
-            endpoint.tag.to_lowercase().contains(&needle)
-                || endpoint.provider_name.to_lowercase().contains(&needle)
-        })
-        .cloned()
-        .collect::<Vec<EndpointEntry>>();
-    matched.sort_by(|left, right| {
-        let exact = |entry: &EndpointEntry| i32::from(!entry.tag.eq_ignore_ascii_case(partial));
-        exact(right)
-            .cmp(&exact(left))
-            .then_with(|| left.tag.cmp(&right.tag))
-    });
-    matched.truncate(MAX_MODEL_CHOICES);
-    matched
 }
 
 /// The subset of `OpenRouter`'s model-list response we care about.
@@ -804,52 +582,6 @@ struct Architecture {
     /// The input modalities the model accepts, for example `text` and `image`.
     #[serde(default)]
     input_modalities: Vec<String>,
-}
-
-/// The subset of a model's endpoint listing we care about.
-#[derive(Deserialize)]
-struct EndpointsResponse {
-    /// The model and the providers serving it.
-    data: EndpointsData,
-}
-
-/// One model's endpoint listing.
-#[derive(Deserialize)]
-struct EndpointsData {
-    /// The providers currently serving the model.
-    #[serde(default)]
-    endpoints: Vec<EndpointEntry>,
-}
-
-/// One provider endpoint serving a model.
-#[derive(Clone, Deserialize)]
-pub struct EndpointEntry {
-    /// The slug identifying this endpoint in the `provider` routing fields, for
-    /// example `baidu/fp8` or `google-vertex/us-east5`.
-    tag: String,
-    /// The provider's display name, for example `Baidu`.
-    provider_name: String,
-    /// The quantization the endpoint serves, for example `fp8`.
-    #[serde(default)]
-    quantization: String,
-}
-
-impl EndpointEntry {
-    /// The slug identifying this endpoint in the `provider` routing fields.
-    #[must_use]
-    pub const fn tag(&self) -> &str {
-        self.tag.as_str()
-    }
-
-    /// The choice label: the provider name and its quantization, falling back to
-    /// the slug alone when the quantization is uninteresting.
-    pub fn label(&self) -> String {
-        if self.quantization.is_empty() || self.quantization == "unknown" {
-            self.tag.clone()
-        } else {
-            format!("{} ({})", self.provider_name, self.quantization)
-        }
-    }
 }
 
 /// A model's reasoning metadata, describing whether reasoning can be turned off.
@@ -887,20 +619,12 @@ struct ChatMessageContent {
 #[cfg(test)]
 mod tests {
     use super::{
-        Architecture, CACHE_LIFETIME, ChatResponse, EndpointsResponse, Fetched, LlmError,
-        MAX_MODEL_CHOICES, ModelEntry, ModelsResponse, Reasoning, api_error_message,
-        cached_catalog, cached_endpoints, extract_description, fields_insert_provider,
-        fields_insert_reasoning_off, matching_endpoints, matching_model_ids, model_context_length,
-        model_reasoning_mandatory, model_supports_modality, parse_dialogue_turns, pin_for_model,
-        provider_rejection, rejection_error, rejection_of,
+        Architecture, CACHE_LIFETIME, ChatResponse, Fetched, MAX_MODEL_CHOICES, ModelEntry,
+        ModelsResponse, Reasoning, api_error_message, cached_catalog, extract_description,
+        fields_insert_reasoning_off, matching_model_ids, model_context_length,
+        model_reasoning_mandatory, model_supports_modality, parse_dialogue_turns,
     };
-    use crate::llm::ModelSettings;
     use core::time::Duration;
-    use reqwest::StatusCode;
-    use rig::agent::StreamingError;
-    use rig::completion::CompletionError;
-    use rig::http_client::{Error as RigError, HeaderMap};
-    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -925,24 +649,6 @@ mod tests {
             None,
             "a value at its lifetime is refetched"
         );
-    }
-
-    /// Builds an endpoint entry with the given slug, provider name, and quantization.
-    fn endpoint(tag: &str, provider_name: &str, quantization: &str) -> super::EndpointEntry {
-        super::EndpointEntry {
-            tag: tag.to_owned(),
-            provider_name: provider_name.to_owned(),
-            quantization: quantization.to_owned(),
-        }
-    }
-
-    /// Builds a settings value pinned to `provider` on `model`.
-    fn pinned(model: &str, provider: &str) -> ModelSettings {
-        ModelSettings {
-            model: model.to_owned(),
-            provider: Some(provider.to_owned()),
-            ..ModelSettings::default()
-        }
     }
 
     /// Builds a catalog entry with the given id and input modalities.
@@ -1269,307 +975,5 @@ mod tests {
             cached_catalog(&blank, now).is_none(),
             "an empty catalog is refetched rather than served"
         );
-    }
-
-    /// The endpoints cache serves a fresh listing for the model asked about.
-    #[test]
-    fn cached_endpoints_serves_a_fresh_listing_per_model() {
-        let json = r#"{"data":{"endpoints":[{"tag":"baidu/fp8","provider_name":"Baidu"}]}}"#;
-        let endpoints = serde_json::from_str::<EndpointsResponse>(json)
-            .map_or_default(|listing| listing.data.endpoints);
-        assert_eq!(endpoints.len(), 1, "the fixture listing parses");
-        let now = Instant::now();
-        let slot = Mutex::new(HashMap::from([(
-            "vendor/model".to_owned(),
-            Fetched::new(endpoints, now),
-        )]));
-        assert_eq!(
-            cached_endpoints(&slot, "vendor/model", now).map(|found| found.len()),
-            Some(1),
-            "the cached model's listing is served"
-        );
-        assert!(
-            cached_endpoints(&slot, "vendor/other", now).is_none(),
-            "another model is not"
-        );
-        assert!(
-            now.checked_add(CACHE_LIFETIME)
-                .is_some_and(|stale| cached_endpoints(&slot, "vendor/model", stale).is_none()),
-            "a stale listing is refetched"
-        );
-    }
-
-    /// The endpoint listing parses, and a pin survives only for a model that
-    /// actually serves that slug.
-    #[test]
-    fn pin_for_model_keeps_only_an_offered_slug() {
-        let json = r#"{"data":{"id":"vendor/model","endpoints":[
-            {"tag":"baidu/fp8","provider_name":"Baidu","quantization":"fp8"},
-            {"tag":"wafer","provider_name":"Wafer","quantization":"unknown"}
-        ]}}"#;
-        let parsed = serde_json::from_str::<EndpointsResponse>(json);
-        assert!(parsed.is_ok(), "the endpoint listing should parse");
-        let Ok(listing) = parsed else { return };
-        let endpoints = &listing.data.endpoints;
-
-        assert_eq!(
-            pin_for_model(Some("baidu/fp8"), endpoints),
-            Some("baidu/fp8"),
-            "a slug the model serves is kept"
-        );
-        assert_eq!(
-            pin_for_model(Some("vendor/elsewhere"), endpoints),
-            None,
-            "a slug the model does not serve is dropped, since it would fail every request"
-        );
-        assert_eq!(
-            pin_for_model(None, endpoints),
-            None,
-            "an unpinned model stays unpinned"
-        );
-        assert_eq!(
-            pin_for_model(Some("baidu/fp8"), &[]),
-            None,
-            "a pin is dropped when the lookup yields nothing, since it cannot be confirmed"
-        );
-    }
-
-    /// A pin rides along only for the pinned model: the utility calls run the
-    /// vision, audio, and tag models, which the slug does not name.
-    #[test]
-    fn provider_field_is_added_only_for_the_pinned_model() {
-        let settings = pinned("vendor/main", "vendor/fp8");
-
-        let mut own = serde_json::json!({ "model": "vendor/main" });
-        fields_insert_provider(&mut own, &settings);
-        assert_eq!(
-            own.get("provider"),
-            Some(&serde_json::json!({
-                "only": ["vendor/fp8"],
-                "allow_fallbacks": false,
-            })),
-            "a body naming the pinned model carries the hard pin"
-        );
-
-        let mut other = serde_json::json!({ "model": "vendor/vision" });
-        fields_insert_provider(&mut other, &settings);
-        assert!(
-            other.get("provider").is_none(),
-            "a body naming another model is left unrouted, since the slug names \
-             one endpoint of the pinned model only"
-        );
-
-        let mut unpinned = serde_json::json!({ "model": "vendor/main" });
-        fields_insert_provider(&mut unpinned, &ModelSettings::default());
-        assert!(
-            unpinned.get("provider").is_none(),
-            "an unpinned model sends no provider field at all"
-        );
-    }
-
-    /// The provider picker matches a partial against the slug and the display
-    /// name either way round, and an exact slug sorts first.
-    #[test]
-    fn matching_endpoints_filters_and_ranks() {
-        let endpoints = vec![
-            endpoint("deepinfra/fp8", "DeepInfra", "fp8"),
-            endpoint("baidu/fp8", "Baidu", "fp8"),
-            endpoint("wafer", "Wafer", "unknown"),
-        ];
-
-        assert_eq!(
-            matching_endpoints(&endpoints, "baidu")
-                .into_iter()
-                .map(|entry| entry.tag().to_owned())
-                .collect::<Vec<String>>(),
-            vec!["baidu/fp8".to_owned()],
-            "a partial matching the slug finds that endpoint"
-        );
-        assert_eq!(
-            matching_endpoints(&endpoints, "deepinfra").len(),
-            1,
-            "a partial matching the slug mid-string still matches"
-        );
-        assert_eq!(
-            matching_endpoints(&endpoints, "Baidu").len(),
-            1,
-            "the display name matches case-insensitively too"
-        );
-        assert!(
-            matching_endpoints(&endpoints, "nonesuch").is_empty(),
-            "a partial matching nothing yields no choices"
-        );
-
-        let ambiguous = vec![
-            endpoint("vendor/zulu", "Vendor", "fp8"),
-            endpoint("vendor/alpha", "Vendor", "fp8"),
-        ];
-        let ranked = matching_endpoints(&ambiguous, "vendor")
-            .into_iter()
-            .map(|entry| entry.tag().to_owned())
-            .collect::<Vec<String>>();
-        assert_eq!(
-            ranked,
-            vec!["vendor/alpha".to_owned(), "vendor/zulu".to_owned()],
-            "an exact-slug-less partial falls back to alphabetical order"
-        );
-    }
-
-    /// The picker is capped at Discord's autocomplete choice limit, like the
-    /// model-id picker.
-    #[test]
-    fn matching_endpoints_caps_at_the_choice_limit() {
-        let endpoints = (0_u8..30_u8)
-            .map(|index| endpoint(&format!("vendor/provider-{index:02}"), "Vendor", "fp8"))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            matching_endpoints(&endpoints, "vendor").len(),
-            MAX_MODEL_CHOICES,
-            "the list is truncated to Discord's choice limit"
-        );
-    }
-
-    /// The label names the provider and its quantization, and falls back to the
-    /// bare slug when the quantization says nothing useful.
-    #[test]
-    fn endpoint_label_names_the_provider_and_quantization() {
-        assert_eq!(
-            endpoint("baidu/fp8", "Baidu", "fp8").label(),
-            "Baidu (fp8)",
-            "a known quantization is shown beside the provider"
-        );
-        assert_eq!(
-            endpoint("wafer", "Wafer", "unknown").label(),
-            "wafer",
-            "an unknown quantization falls back to the slug alone"
-        );
-    }
-
-    /// The exact body `OpenRouter` returns when a pin cannot be satisfied is
-    /// recognized, and the providers that do serve the model are extracted, so
-    /// the user can be told which slug to pick instead.
-    #[test]
-    fn provider_rejection_names_the_providers_that_could_serve() {
-        let body = r#"{"error":{"message":"No allowed providers are available for the selected model. Providers serving openai/gpt-3.5-turbo: openai, but your request's provider.only preference permits only: definitely-not-a-real-provider/xyz.","code":404,"metadata":{"available_providers":["openai"],"requested_providers":["definitely-not-a-real-provider/xyz"],"failed_routing_step":"Filter by Allowed Providers"}}}"#;
-        let rejection = provider_rejection(body);
-        assert_eq!(
-            rejection.as_ref().map(|found| found.model.as_str()),
-            Some("openai/gpt-3.5-turbo"),
-            "the rejected model is named, so the user knows which pin to change"
-        );
-        assert_eq!(
-            rejection.as_ref().map(|found| found.available.as_slice()),
-            Some(["openai".to_owned()].as_slice()),
-            "the providers that do serve the model are extracted from the routing metadata"
-        );
-    }
-
-    /// A rejection listing several alternatives keeps them all, so the user is
-    /// not left guessing which slug would work.
-    #[test]
-    fn provider_rejection_keeps_every_available_provider() {
-        let body = r#"{"error":{"message":"No allowed providers are available.","code":404,"metadata":{"available_providers":["baidu/fp8","wafer","novita/fp8"],"requested_providers":["gone"],"failed_routing_step":"Filter by Allowed Providers"}}}"#;
-        let rejection = provider_rejection(body);
-        assert_eq!(
-            rejection.as_ref().map(|found| found.available.len()),
-            Some(3),
-            "each provider that could serve the model is kept"
-        );
-    }
-
-    /// An ordinary `OpenRouter` failure is not a provider rejection, and a body
-    /// that is not that envelope at all parses to nothing rather than panicking.
-    #[test]
-    fn provider_rejection_ignores_unrelated_failures() {
-        for body in [
-            r#"{"error":{"message":"No credits","code":402}}"#,
-            r#"{"error":{"message":"No allowed providers are available."}}"#,
-            "not json at all",
-            "",
-        ] {
-            assert!(
-                provider_rejection(body).is_none(),
-                "a body without routing metadata is not a provider rejection"
-            );
-        }
-    }
-
-    /// Builds a rig streaming error carrying `body` as a failed `OpenRouter`
-    /// response, the shape a provider rejection arrives in.
-    fn rejected_stream(body: &str) -> StreamingError {
-        StreamingError::Completion(CompletionError::HttpError(
-            RigError::InvalidStatusCodeWithDetails {
-                status: StatusCode::NOT_FOUND,
-                body: body.to_owned(),
-                headers: Box::new(HeaderMap::new()),
-            },
-        ))
-    }
-
-    /// A `StreamingError` carrying the real 404 body is recognized as a rejected
-    /// pin, and the slugs that would work are extracted from it. This is the glue
-    /// between rig's error and the user-facing notice.
-    #[test]
-    fn a_rejected_pin_is_recognized_from_a_streaming_error() {
-        let body = r#"{"error":{"message":"No allowed providers are available for the selected model. Providers serving vendor/main: wafer, novita/fp8, but your request's provider.only preference permits only: gone/now.","code":404,"metadata":{"available_providers":["wafer","novita/fp8"],"requested_providers":["gone/now"],"failed_routing_step":"Filter by Allowed Providers"}}}"#;
-        let rejection = rejection_of(&rejected_stream(body));
-        assert_eq!(
-            rejection.map(|found| (found.model, found.available.join(", "))),
-            Some(("vendor/main".to_owned(), "wafer, novita/fp8".to_owned())),
-            "the rejection is read out of the streaming error, ready for display"
-        );
-    }
-
-    /// A stream error that is not a routing rejection yields nothing, so an
-    /// ordinary failure keeps its existing generic notice.
-    #[test]
-    fn an_ordinary_stream_error_is_not_a_rejection() {
-        assert!(
-            rejection_of(&rejected_stream(
-                r#"{"error":{"message":"No credits","code":402}}"#
-            ))
-            .is_none(),
-            "a non-routing failure is not reported as a rejection"
-        );
-        assert!(
-            rejection_of(&StreamingError::Completion(CompletionError::ResponseError(
-                "Response did not contain a valid message or tool call".into()
-            )))
-            .is_none(),
-            "a malformed response is not reported as a rejection"
-        );
-    }
-
-    /// A failed utility call whose body is a routing rejection becomes the
-    /// dedicated provider error, carrying the slugs that would have worked, so
-    /// a vision or tag model pinned to a dead provider says so.
-    #[test]
-    fn a_utility_call_rejection_becomes_the_provider_error() {
-        let body = r#"{"error":{"message":"No allowed providers are available for the selected model. Providers serving vendor/main: wafer, but your request's provider.only preference permits only: gone/now.","code":404,"metadata":{"available_providers":["wafer","novita/fp8"],"requested_providers":["gone/now"]}}}"#;
-        let error = rejection_error(body);
-        assert!(
-            matches!(
-                error,
-                Some(LlmError::ProviderRejected { ref model, ref available })
-                    if model == "vendor/main" && available == "wafer, novita/fp8"
-            ),
-            "a routing rejection becomes the provider error naming the model and \
-             the slugs that would work, got {error:?}"
-        );
-    }
-
-    /// An ordinary non-success response stays the generic HTTP error, so a bad
-    /// key or an empty balance is not misreported as a provider problem.
-    #[test]
-    fn an_ordinary_utility_failure_stays_an_http_error() {
-        for body in [
-            r#"{"error":{"message":"No credits","code":402}}"#,
-            r#"{"error":{"message":"No allowed providers are available."}}"#,
-        ] {
-            assert!(
-                rejection_error(body).is_none(),
-                "a failure without routing metadata keeps the generic HTTP error"
-            );
-        }
     }
 }

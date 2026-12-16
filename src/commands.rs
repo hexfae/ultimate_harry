@@ -25,8 +25,7 @@ pub use tts::tts;
 pub use voice::voice;
 
 use poise::serenity_prelude::{
-    AutocompleteChoice, CreateAutocompleteResponse, InstallationContext, ResolvedOption,
-    ResolvedValue,
+    AutocompleteChoice, CreateAutocompleteResponse, InstallationContext,
 };
 use snafu::ResultExt as _;
 use tokio::time::sleep;
@@ -38,13 +37,13 @@ use crate::{
     constants::{MAX_RESULTS, TRANSIENT_LINGER},
     database::DatabaseError,
     error::{AppError, DeleteMessageSnafu, SendMessageSnafu},
-    llm::{matching_endpoints, matching_model_ids, model_catalog, model_endpoints},
+    llm::{matching_model_ids, model_catalog},
     models::character::Character,
     phrases::no_character,
     shortcodes::strip_custom_emoji,
     traits::SayEphemeral as _,
     tts::{TtsManager, filter_voices},
-    util::{CLEAR_KEYWORD, ellipsize, report_error},
+    util::{ellipsize, report_error},
 };
 
 /// Returns the full list of the bot's slash commands.
@@ -317,111 +316,6 @@ pub async fn autocomplete_audio_model<'a>(
     autocomplete_models(partial, Some("audio")).await
 }
 
-/// The options of the command invocation being autocompleted.
-///
-/// An autocomplete interaction carries every option of the command, not just
-/// the focused one, so a picker can read what the user already chose for an
-/// earlier option. A prefix invocation has no such options.
-const fn invocation_options(ctx: Context<'_>) -> &[ResolvedOption<'_>] {
-    match ctx {
-        Context::Application(app) => app.args,
-        Context::Prefix(_) => &[],
-    }
-}
-
-/// The value the user already supplied for the option named `name`, if any.
-///
-/// Both a filled option and the focused one being typed carry their text, so a
-/// picker downstream of a model option sees the model as soon as it is picked.
-fn chosen_option<'a>(args: &'a [ResolvedOption<'a>], name: &str) -> Option<&'a str> {
-    args.iter()
-        .find(|option| option.name == name)
-        .and_then(|option| match &option.value {
-            ResolvedValue::String(value) | ResolvedValue::Autocomplete { value, .. } => {
-                Some(*value)
-            }
-            _ => None,
-        })
-        .filter(|value| !value.is_empty())
-}
-
-/// Builds an autocomplete response of the provider slugs serving `model`, from
-/// the `OpenRouter` endpoint listing.
-///
-/// Exempt from mutation testing: it only shapes what a live `OpenRouter` lookup
-/// returns, and the shaping itself is [`fit_choices`], which is tested.
-#[mutants::skip]
-async fn autocomplete_providers_of<'a>(
-    model: &str,
-    partial: &str,
-) -> CreateAutocompleteResponse<'a> {
-    let endpoints = model_endpoints(model).await;
-    let mut choices: Vec<(String, String)> = clear_choice(partial).into_iter().collect();
-    choices.extend(
-        matching_endpoints(&endpoints, partial)
-            .into_iter()
-            .map(|endpoint| (endpoint.label(), endpoint.tag().to_owned())),
-    );
-    autocomplete_response(choices)
-}
-
-/// The "no pin" choice offered first in the provider autocomplete, submitting
-/// the clear keyword, as long as what the user has typed could still be it.
-fn clear_choice(partial: &str) -> Option<(String, String)> {
-    CLEAR_KEYWORD
-        .starts_with(&partial.trim().to_lowercase())
-        .then(|| ("ingen (ingen låsning)".to_owned(), CLEAR_KEYWORD.to_owned()))
-}
-
-/// Returns an autocomplete response of the `OpenRouter` provider slugs serving
-/// the model chosen in the same `/modell` invocation, falling back to the
-/// configured model while that option is still empty.
-///
-/// A slug names one endpoint of one model, so the list has to follow the model
-/// rather than being a fixed set.
-pub async fn autocomplete_provider<'a>(
-    ctx: Context<'_>,
-    partial: &str,
-) -> CreateAutocompleteResponse<'a> {
-    let args = invocation_options(ctx);
-    let chosen = chosen_option(args, "modell").map(str::to_owned);
-    let Some(model) = chosen else {
-        let settings = ctx.data().db.model_settings().await;
-        return autocomplete_providers_of(&settings.model, partial).await;
-    };
-    autocomplete_providers_of(&model, partial).await
-}
-
-/// Returns an autocomplete response of the `OpenRouter` provider slugs serving
-/// the model a `/gubbe modell` invocation will end up using: the model chosen in
-/// the same invocation, else the named character's own model, else the global
-/// one.
-pub async fn autocomplete_character_provider<'a>(
-    ctx: Context<'_>,
-    partial: &str,
-) -> CreateAutocompleteResponse<'a> {
-    let model = character_provider_model(ctx).await;
-    autocomplete_providers_of(&model, partial).await
-}
-
-/// The model a `/gubbe modell` invocation's provider list should follow: the
-/// model chosen in the same invocation, else the named character's own model,
-/// else the global one.
-async fn character_provider_model(ctx: Context<'_>) -> String {
-    let args = invocation_options(ctx);
-    if let Some(model) = chosen_option(args, "modell") {
-        return model.to_owned();
-    }
-    let db = &ctx.data().db;
-    if let Some(name) = chosen_option(args, "namn")
-        && let Ok(ranked) = db.characters_by_similarity(name.to_owned()).await
-        && let Some(character) = ranked.into_iter().next()
-    {
-        return db.resolved_model_settings(&character).await.model;
-    }
-    db.model_settings().await.model
-}
-
 /// Returns an auto completion response from characters found in the database, sorted by similarity to the input.
 pub async fn autocomplete<'a>(ctx: Context<'_>, partial: &str) -> CreateAutocompleteResponse<'a> {
     autocomplete_from(
@@ -481,8 +375,8 @@ pub async fn autocomplete_elevenlabs_voice<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        CHOICE_LIMIT, autocomplete_from, autocomplete_from_names, clear_choice, fit_choices,
-        is_member_of_any, is_user_installable, partitioned_commands,
+        CHOICE_LIMIT, autocomplete_from, autocomplete_from_names, fit_choices, is_member_of_any,
+        is_user_installable, partitioned_commands,
     };
     use crate::app_state::AppState;
     use crate::commands::{character, model, tts};
@@ -547,24 +441,6 @@ mod tests {
         );
     }
 
-    /// The provider list offers the "no pin" choice while the input could still
-    /// be the clear keyword, and drops it once it cannot.
-    #[test]
-    fn clear_choice_follows_the_input() {
-        for partial in ["", "in", "INGEN"] {
-            assert_eq!(
-                clear_choice(partial).map(|(_, value)| value).as_deref(),
-                Some("ingen"),
-                "{partial:?} could still be the keyword"
-            );
-        }
-        assert_eq!(
-            clear_choice("baidu"),
-            None,
-            "a provider name is not the keyword"
-        );
-    }
-
     /// Whether `command` has a parameter named `parameter` with an autocomplete callback.
     fn has_autocomplete(command: &poise::Command<AppState, AppError>, parameter: &str) -> bool {
         command
@@ -581,10 +457,6 @@ mod tests {
         assert!(
             has_autocomplete(&global, "modell"),
             "/modell's modell parameter offers model autocomplete"
-        );
-        assert!(
-            has_autocomplete(&global, "leverantör"),
-            "/modell's leverantör parameter offers provider autocomplete"
         );
         assert!(
             has_autocomplete(&global, "syn-modell"),
@@ -607,12 +479,6 @@ mod tests {
                 .as_ref()
                 .is_some_and(|subcommand| has_autocomplete(subcommand, "modell")),
             "/gubbe modell's modell parameter offers model autocomplete"
-        );
-        assert!(
-            character_model
-                .as_ref()
-                .is_some_and(|subcommand| has_autocomplete(subcommand, "leverantör")),
-            "/gubbe modell's leverantör parameter offers provider autocomplete"
         );
     }
 

@@ -2,12 +2,9 @@
 
 use crate::{
     AppResult, Context,
-    commands::{
-        autocomplete, autocomplete_character_provider, autocomplete_model,
-        first_character_or_notify,
-    },
+    commands::{autocomplete, autocomplete_model, first_character_or_notify},
     error::SendMessageSnafu,
-    llm::{CharacterModelSettings, model_endpoints, pin_for_model},
+    llm::CharacterModelSettings,
     phrases,
     traits::SayEphemeral as _,
     util::unless_cleared,
@@ -16,9 +13,9 @@ use snafu::ResultExt as _;
 
 /// Ställer in en gubbes AI-modellinställningar.
 ///
-/// Only the model, its provider pin, and the temperature can be overridden per
-/// character; the API key and the vision/audio fallback models always come from
-/// the global `/modell` settings.
+/// Only the model and the temperature can be overridden per character; the API
+/// key and the vision/audio fallback models always come from the global
+/// `/modell` settings.
 #[poise::command(slash_command, rename = "modell")]
 pub async fn model(
     ctx: Context<'_>,
@@ -30,10 +27,6 @@ pub async fn model(
     #[description = "Modellen att använda (ingen = den globala)"]
     #[autocomplete = autocomplete_model]
     model: Option<String>,
-    #[rename = "leverantör"]
-    #[description = "Leverantören att låsa modellen till (ingen = ingen låsning)"]
-    #[autocomplete = autocomplete_character_provider]
-    provider: Option<String>,
     #[rename = "temperatur"]
     #[description = "Temperaturen (högre = mer slumpmässig)"]
     temperature: Option<f32>,
@@ -55,7 +48,8 @@ pub async fn model(
         return Ok(());
     }
 
-    if model.is_none() && temperature.is_none() && provider.is_none() {
+    let choices = CharacterModelSettings { model, temperature };
+    if choices.is_empty() {
         let model_settings = db.resolved_model_settings(&character).await;
         let scope = if character.has_model_settings() {
             "egna inställningar"
@@ -68,24 +62,10 @@ pub async fn model(
         return Ok(());
     }
 
-    let switched_model = model.is_some();
-    let mut overrides = with_choices(
+    let overrides = with_choices(
         character.model_settings().cloned().unwrap_or_default(),
-        model,
-        provider,
-        temperature,
+        choices,
     );
-    // a provider slug names one endpoint of one model, so switching models
-    // leaves a pin the new model does not serve behind, failing every request
-    if switched_model {
-        let new_model = match overrides.model.clone() {
-            Some(own) => own,
-            None => db.model_settings().await.model,
-        };
-        let endpoints = model_endpoints(&new_model).await;
-        overrides.provider =
-            pin_for_model(overrides.provider.as_deref(), &endpoints).map(str::to_owned);
-    }
     db.set_character_model_settings(character.id(), overrides)
         .await?;
     ctx.say_ephemeral(phrases::done())
@@ -94,22 +74,17 @@ pub async fn model(
     Ok(())
 }
 
-/// Applies the supplied `/gubbe modell` options to a character's `overrides`,
+/// Applies the supplied `/gubbe modell` `choices` to a character's `overrides`,
 /// leaving the omitted ones untouched. The clear keyword removes the model
-/// override (falling back to the global model) or the provider pin.
+/// override, falling back to the global model.
 fn with_choices(
     mut overrides: CharacterModelSettings,
-    model: Option<String>,
-    provider: Option<String>,
-    temperature: Option<f32>,
+    choices: CharacterModelSettings,
 ) -> CharacterModelSettings {
-    if let Some(chosen) = model {
+    if let Some(chosen) = choices.model {
         overrides.model = unless_cleared(chosen);
     }
-    if let Some(chosen) = provider {
-        overrides.provider = unless_cleared(chosen);
-    }
-    overrides.temperature = temperature.or(overrides.temperature);
+    overrides.temperature = choices.temperature.or(overrides.temperature);
     overrides
 }
 
@@ -123,7 +98,6 @@ mod tests {
     fn current() -> CharacterModelSettings {
         CharacterModelSettings {
             model: Some("own/model".to_owned()),
-            provider: Some("own/fp8".to_owned()),
             temperature: Some(0.5),
         }
     }
@@ -131,13 +105,12 @@ mod tests {
     /// Omitted options leave the current overrides as they are.
     #[test]
     fn omitted_options_keep_the_current_overrides() {
-        let kept = with_choices(current(), None, None, None);
+        let kept = with_choices(current(), CharacterModelSettings::default());
         assert_eq!(
             kept.model.as_deref(),
             Some("own/model"),
             "the model is kept"
         );
-        assert_eq!(kept.provider.as_deref(), Some("own/fp8"), "the pin is kept");
         assert_eq!(
             kept.temperature.map(f32::to_bits),
             Some(0.5_f32.to_bits()),
@@ -150,19 +123,15 @@ mod tests {
     fn supplied_options_replace_the_current_overrides() {
         let replaced = with_choices(
             current(),
-            Some("new/model".to_owned()),
-            Some("new/fp8".to_owned()),
-            Some(1.5),
+            CharacterModelSettings {
+                model: Some("new/model".to_owned()),
+                temperature: Some(1.5),
+            },
         );
         assert_eq!(
             replaced.model.as_deref(),
             Some("new/model"),
             "the model is replaced"
-        );
-        assert_eq!(
-            replaced.provider.as_deref(),
-            Some("new/fp8"),
-            "the pin is replaced"
         );
         assert_eq!(
             replaced.temperature.map(f32::to_bits),
@@ -171,19 +140,19 @@ mod tests {
         );
     }
 
-    /// The clear keyword removes the model override and the pin.
+    /// The clear keyword removes the model override.
     #[test]
-    fn the_clear_keyword_removes_the_model_and_the_pin() {
+    fn the_clear_keyword_removes_the_model() {
         let cleared = with_choices(
             current(),
-            Some(CLEAR_KEYWORD.to_owned()),
-            Some(CLEAR_KEYWORD.to_owned()),
-            None,
+            CharacterModelSettings {
+                model: Some(CLEAR_KEYWORD.to_owned()),
+                temperature: None,
+            },
         );
         assert_eq!(
             cleared.model, None,
             "the model falls back to the global one"
         );
-        assert_eq!(cleared.provider, None, "the pin is removed");
     }
 }
