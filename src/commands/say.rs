@@ -123,11 +123,7 @@ fn resolve_reading(settings: &TtsSettings, choice: &str) -> Option<Reading> {
     {
         return Some(Reading::Auto);
     }
-    let lowered = trimmed.to_lowercase();
-    let voice = settings
-        .voices()
-        .iter()
-        .find(|voice| voice.name.to_lowercase() == lowered)?;
+    let voice = settings.voice_named(trimmed)?;
     Some(Reading::Solo {
         voice_id: voice.voice_id.clone(),
         model: settings.solo_model(&voice.voice_id).to_owned(),
@@ -142,11 +138,7 @@ fn reading_candidates(settings: &TtsSettings, partial: &str) -> Vec<String> {
     if read_aloud::AUTO_LABEL.to_lowercase().contains(&lowered) {
         names.push(read_aloud::AUTO_LABEL.to_owned());
     }
-    for voice in settings.voices() {
-        if voice.name.to_lowercase().contains(&lowered) {
-            names.push(voice.name.clone());
-        }
-    }
+    names.extend(settings.voice_names_containing(partial));
     names
 }
 

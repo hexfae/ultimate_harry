@@ -301,6 +301,26 @@ impl TtsSettings {
         }
     }
 
+    /// The names of the palette voices containing `partial`, ignoring case.
+    #[must_use]
+    pub fn voice_names_containing(&self, partial: &str) -> Vec<String> {
+        let lowered = partial.to_lowercase();
+        self.voices
+            .iter()
+            .filter(|voice| voice.name.to_lowercase().contains(&lowered))
+            .map(|voice| voice.name.clone())
+            .collect()
+    }
+
+    /// The palette voice called `name`, ignoring case and surrounding whitespace.
+    #[must_use]
+    pub fn voice_named(&self, name: &str) -> Option<&VoiceEntry> {
+        let lowered = name.trim().to_lowercase();
+        self.voices
+            .iter()
+            .find(|voice| voice.name.to_lowercase() == lowered)
+    }
+
     /// Resolves the voice to speak `character` in: the character's own linked voice
     /// if it has one, otherwise the configured generic default. `None` when neither
     /// is set, so the caller can report that there is nothing to speak with.

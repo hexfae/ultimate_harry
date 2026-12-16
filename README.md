@@ -18,7 +18,7 @@ limit)
 - TTS via ElevenLabs V4 API (V2 opt-in per voice)
 - Automatically adds ElevenLabs audio tags (e.g. `[laughs]`, `[angry]`)
 - User-installable TTS command, for doing TTS anywhere
-- Dubbing audio and video into a character's voice, via ElevenLabs Voice Changer V2
+- Dubbing audio and video into another voice, via ElevenLabs Voice Changer V2
 - Text streaming (1s intervals, due to Discord's rate limits)
 - Fun statistics, per user/character
 - On models without vision/hearing, hand off to a capable model that describes
@@ -83,8 +83,8 @@ characters with `/gubbe återuppliva`. Duplicate a character with `/gubbe klona`
 Set a character's color (the strip of color on the left of the embed) with
 `/gubbe färg`.
 
-Replace the voice in an audio or video file with a character's voice using
-`/dubba`. The file can be in any format `ffmpeg` reads, up to five minutes long.
+Replace the voice in an audio or video file with one created with `/röst skapa`
+using `/dubba`. The file can be in any format `ffmpeg` reads, up to five minutes long.
 Everyone in it gets the same voice, and music and sound effects are removed. The
 new voice sets its own pace, so it can drift from the picture in a video.
 

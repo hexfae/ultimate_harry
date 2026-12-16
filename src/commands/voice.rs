@@ -2,13 +2,12 @@
 
 use crate::{
     AppResult, Context,
-    commands::{autocomplete_elevenlabs_voice, autocomplete_from_names},
+    commands::{autocomplete_elevenlabs_voice, autocomplete_palette_voice},
     error::SendMessageSnafu,
     phrases,
     traits::SayEphemeral as _,
     tts::VoiceEntry,
 };
-use poise::serenity_prelude::CreateAutocompleteResponse;
 use snafu::ResultExt as _;
 
 /// Hanterar röster för uppläsning.
@@ -66,7 +65,7 @@ pub async fn delete(
     ctx: Context<'_>,
     #[rename = "namn"]
     #[description = "Namnet på rösten att döda"]
-    #[autocomplete = autocomplete_voice]
+    #[autocomplete = autocomplete_palette_voice]
     name: String,
 ) -> AppResult {
     let db = &ctx.data().db;
@@ -109,17 +108,4 @@ pub async fn view(ctx: Context<'_>) -> AppResult {
     };
     ctx.say_ephemeral(message).await.context(SendMessageSnafu)?;
     Ok(())
-}
-
-/// Autocompletes palette voice names, sorted by their match against the input.
-async fn autocomplete_voice<'a>(ctx: Context<'_>, partial: &str) -> CreateAutocompleteResponse<'a> {
-    let settings = ctx.data().db.tts_settings().await;
-    let lowered = partial.to_lowercase();
-    let names = settings
-        .voices()
-        .iter()
-        .filter(|voice| voice.name.to_lowercase().contains(&lowered))
-        .map(|voice| voice.name.clone())
-        .collect::<Vec<String>>();
-    autocomplete_from_names(names)
 }

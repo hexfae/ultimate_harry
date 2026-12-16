@@ -204,6 +204,22 @@ pub fn autocomplete_from_names<'a>(names: Vec<String>) -> CreateAutocompleteResp
     autocomplete_response(names.into_iter().map(|name| (name.clone(), name)).collect())
 }
 
+/// Autocompletes the names of the palette voices containing the input.
+///
+/// Exempt from mutation testing: it needs a live Discord context, so no unit test
+/// can call it. The names come from [`TtsSettings::voice_names_containing`], which
+/// is covered by the `/säg` autocomplete tests.
+///
+/// [`TtsSettings::voice_names_containing`]: crate::tts::TtsSettings::voice_names_containing
+#[mutants::skip]
+pub async fn autocomplete_palette_voice<'a>(
+    ctx: Context<'_>,
+    partial: &str,
+) -> CreateAutocompleteResponse<'a> {
+    let settings = ctx.data().db.tts_settings().await;
+    autocomplete_from_names(settings.voice_names_containing(partial))
+}
+
 /// Builds an autocomplete response from a similarity-ranked character query,
 /// swallowing a ranking failure into an empty list (logged) so the picker stays
 /// responsive. `what` names the queried set for the warning.

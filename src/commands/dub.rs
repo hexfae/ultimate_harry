@@ -1,12 +1,13 @@
-//! The bot's Discord slash command for dubbing a file with a character's voice.
+//! The bot's Discord slash command for dubbing a file in a chosen voice.
 
 use crate::{
-    AppResult, ApplicationContext, Context,
-    commands::{autocomplete, first_character_or_notify},
+    AppResult, ApplicationContext,
+    commands::autocomplete_palette_voice,
     dub,
     error::{SendMessageSnafu, SendResponseSnafu},
-    read_aloud,
-    tts::{TtsError, TtsManager, media_filename},
+    phrases, read_aloud,
+    traits::SayEphemeral as _,
+    tts::{TtsManager, media_filename},
 };
 use poise::{
     CreateReply,
@@ -14,35 +15,34 @@ use poise::{
 };
 use snafu::ResultExt as _;
 
-/// Dubbar ett ljud eller en video med en gubbes röst.
+/// Dubbar ett ljud eller en video med en vald röst.
 #[poise::command(slash_command, rename = "dubba")]
 pub async fn dub(
     ctx: ApplicationContext<'_>,
-    #[rename = "namn"]
-    #[description = "Gubbens namn"]
-    #[autocomplete = autocomplete]
+    #[rename = "röst"]
+    #[description = "Rösten att dubba med"]
+    #[autocomplete = autocomplete_palette_voice]
     name: String,
     #[rename = "fil"]
     #[description = "Ljudet eller videon att dubba (högst 5 minuter)"]
     file: Attachment,
 ) -> AppResult {
-    let Some(character) = first_character_or_notify(Context::Application(ctx), name).await? else {
+    let settings = ctx.data().db.tts_settings().await;
+    let Some(voice) = settings.voice_named(&name) else {
+        ctx.say_ephemeral(phrases::no_voice(&name))
+            .await
+            .context(SendMessageSnafu)?;
         return Ok(());
     };
-    let manager = TtsManager::new(ctx.data().db.tts_settings().await);
-    let voice_id = manager.voice_for(&character).ok_or(TtsError::NoVoice)?;
 
     ctx.defer().await.context(SendResponseSnafu)?;
 
     let source = dub::download(&file.url).await?;
     let size_limit = usize::try_from(ctx.interaction.attachment_size_limit).unwrap_or(usize::MAX);
-    let dubbed = dub::dub(&manager, &source, &voice_id, size_limit).await?;
+    let manager = TtsManager::new(settings.clone());
+    let dubbed = dub::dub(&manager, &source, &voice.voice_id, size_limit).await?;
 
-    let filename = media_filename(
-        character.name(),
-        &read_aloud::requested_now(),
-        dubbed.extension,
-    );
+    let filename = media_filename(&voice.name, &read_aloud::requested_now(), dubbed.extension);
     let attachment = CreateAttachment::bytes(dubbed.media, filename);
     ctx.send(CreateReply::default().attachment(attachment))
         .await
