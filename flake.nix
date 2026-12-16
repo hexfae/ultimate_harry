@@ -165,11 +165,10 @@
             # a test that passes against a stubbed-out function still counts as
             # coverage and still lets the bug through.
             #
-            # deliberately not `--in-place`. that keeps the warm target dir and
-            # cuts a mutant from ~27s to ~4s, but it mutates the working tree,
-            # which cargo-mutants documents as unsafe when a run is interrupted.
-            # a commit hook is exactly where an interrupt happens, so the safe
-            # copy is the right trade for a gate
+            # a run costs a ~30s baseline plus 2-3s per mutant. deliberately not
+            # `--in-place`, which mutates the working tree and is documented as
+            # unsafe when a run is interrupted, and a commit hook is exactly
+            # where an interrupt happens
             cargo-mutants = {
               enable = true;
               # the entry must be the absolute store path, not the bare name.
