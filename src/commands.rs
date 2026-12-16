@@ -89,6 +89,41 @@ fn is_user_installable(command: &poise::Command<AppState, AppError>) -> bool {
         .is_some_and(|contexts| contexts.contains(&InstallationContext::User))
 }
 
+/// Whether the user is a member of at least one of the bot's guilds, given the
+/// outcome of looking them up in each guild. A successful lookup grants access;
+/// a failed lookup (the user is absent from that guild, or the lookup errored)
+/// counts as not a member there. A user the bot shares no guild with is denied,
+/// as is the empty case where the bot is in no guilds, so the gate fails closed.
+fn is_member_of_any<MemberError>(
+    lookups: impl IntoIterator<Item = Result<(), MemberError>>,
+) -> bool {
+    lookups.into_iter().any(|lookup| lookup.is_ok())
+}
+
+/// The poise check gating the user-installable commands. Discord offers those in
+/// servers, DMs, and group chats where the bot is not present; this allows them
+/// only for users who share a guild with the bot, refusing everyone else with an
+/// ephemeral notice (a failed check is otherwise silent).
+///
+/// Exempt from mutation testing: it looks members up in live Discord guilds, so no
+/// unit test can call it. Its verdict comes from [`is_member_of_any`], which is tested.
+#[mutants::skip]
+pub async fn require_guild_member(ctx: Context<'_>) -> AppResult<bool> {
+    let user = ctx.author().id;
+    let serenity_ctx = ctx.serenity_context();
+    let mut lookups = Vec::new();
+    for guild in ctx.cache().guilds() {
+        lookups.push(guild.member(serenity_ctx, user).await.map(|_member| ()));
+    }
+    if is_member_of_any(lookups) {
+        return Ok(true);
+    }
+    ctx.say_ephemeral("Det här kommandot är bara för Harrys eget folk. Ut med dig.")
+        .await
+        .context(SendMessageSnafu)?;
+    Ok(false)
+}
+
 /// Sends the shared "no character found" notice ephemerally, then deletes it
 /// after a short linger, so every command that finds no character responds the
 /// same transient way.
@@ -447,10 +482,10 @@ pub async fn autocomplete_elevenlabs_voice<'a>(
 mod tests {
     use super::{
         CHOICE_LIMIT, autocomplete_from, autocomplete_from_names, clear_choice, fit_choices,
-        is_user_installable, partitioned_commands,
+        is_member_of_any, is_user_installable, partitioned_commands,
     };
     use crate::app_state::AppState;
-    use crate::commands::{character, model, say, tts};
+    use crate::commands::{character, model, tts};
     use crate::constants::MAX_RESULTS;
     use crate::error::AppError;
     use crate::models::character::Character;
@@ -581,12 +616,32 @@ mod tests {
         );
     }
 
-    /// `/säg` is user-installable so it can be invoked in other servers and DMs.
+    /// A user found in at least one guild is granted access, including when the
+    /// successful lookup is not the first one checked.
     #[test]
-    fn say_is_user_installable() {
+    fn is_member_of_any_grants_on_any_success() {
+        let single: [Result<(), ()>; 1] = [Ok(())];
         assert!(
-            is_user_installable(&say()),
-            "/säg must be user-installable to work outside the bot's guild"
+            is_member_of_any(single),
+            "a single successful lookup grants access"
+        );
+        let later: [Result<(), ()>; 2] = [Err(()), Ok(())];
+        assert!(
+            is_member_of_any(later),
+            "a success after an earlier failure still grants access"
+        );
+    }
+
+    /// A user found in none of the guilds, and the empty case where the bot is in
+    /// no guilds, are both denied so the gate fails closed.
+    #[test]
+    fn is_member_of_any_denies_without_success() {
+        let none: [Result<(), ()>; 2] = [Err(()), Err(())];
+        assert!(!is_member_of_any(none), "all lookups failing denies access");
+        let empty: [Result<(), ()>; 0] = [];
+        assert!(
+            !is_member_of_any(empty),
+            "no guilds to be a member of denies access"
         );
     }
 
@@ -599,25 +654,27 @@ mod tests {
         );
     }
 
-    /// Only `/säg` registers globally; every other command stays guild-scoped.
+    /// `/dubba` and `/säg` register globally, so they can be used in other servers
+    /// and DMs, behind a check since anyone can install them. Every other command
+    /// stays guild-scoped.
     #[test]
-    fn only_say_registers_globally() {
+    fn only_gated_media_commands_register_globally() {
         let (global, guild_scoped) = partitioned_commands();
+        let names: Vec<&str> = global.iter().map(|command| command.name.as_ref()).collect();
         assert_eq!(
-            global.len(),
-            1,
-            "exactly one command, /säg, is registered globally"
+            names,
+            ["dubba", "säg"],
+            "exactly the user-installable commands register globally"
         );
-        assert_eq!(
-            global.first().map(|command| command.name.as_ref()),
-            Some("säg"),
-            "the single global command is /säg"
+        assert!(
+            global.iter().all(|command| !command.checks.is_empty()),
+            "a user-installable command is gated"
         );
         assert!(
             guild_scoped
                 .iter()
-                .all(|command| command.name.as_ref() != "säg"),
-            "/säg must not also be registered per guild"
+                .all(|command| !names.contains(&command.name.as_ref())),
+            "a global command is not also guild-scoped"
         );
     }
 }

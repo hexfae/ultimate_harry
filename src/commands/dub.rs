@@ -2,7 +2,7 @@
 
 use crate::{
     AppResult, ApplicationContext,
-    commands::autocomplete_palette_voice,
+    commands::{autocomplete_palette_voice, require_guild_member},
     dub,
     error::{SendMessageSnafu, SendResponseSnafu},
     phrases, read_aloud,
@@ -16,7 +16,13 @@ use poise::{
 use snafu::ResultExt as _;
 
 /// Dubbar ett ljud eller en video med en vald röst.
-#[poise::command(slash_command, rename = "dubba")]
+#[poise::command(
+    slash_command,
+    rename = "dubba",
+    install_context = "User",
+    interaction_context = "Guild|BotDm|PrivateChannel",
+    check = "require_guild_member"
+)]
 pub async fn dub(
     ctx: ApplicationContext<'_>,
     #[rename = "röst"]

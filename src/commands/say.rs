@@ -2,7 +2,7 @@
 
 use crate::{
     AppResult, Context,
-    commands::autocomplete_from_names,
+    commands::{autocomplete_from_names, require_guild_member},
     error::{SendMessageSnafu, SendResponseSnafu},
     phrases, read_aloud,
     traits::SayEphemeral as _,
@@ -151,41 +151,10 @@ async fn autocomplete_reading_voice<'a>(
     autocomplete_from_names(reading_candidates(&settings, partial))
 }
 
-/// Whether the user is a member of at least one of the bot's guilds, given the
-/// outcome of looking them up in each guild. A successful lookup grants access;
-/// a failed lookup (the user is absent from that guild, or the lookup errored)
-/// counts as not a member there. A user the bot shares no guild with is denied,
-/// as is the empty case where the bot is in no guilds, so the gate fails closed.
-fn is_member_of_any<MemberError>(
-    lookups: impl IntoIterator<Item = Result<(), MemberError>>,
-) -> bool {
-    lookups.into_iter().any(|lookup| lookup.is_ok())
-}
-
-/// The poise check gating `/säg`. The command is user-installable, so Discord
-/// offers it in servers, DMs, and group chats where the bot is not present; this
-/// allows it only for users who share a guild with the bot, refusing everyone
-/// else with an ephemeral notice (a failed check is otherwise silent).
-async fn require_guild_member(ctx: Context<'_>) -> AppResult<bool> {
-    let user = ctx.author().id;
-    let serenity_ctx = ctx.serenity_context();
-    let mut lookups = Vec::new();
-    for guild in ctx.cache().guilds() {
-        lookups.push(guild.member(serenity_ctx, user).await.map(|_member| ()));
-    }
-    if is_member_of_any(lookups) {
-        return Ok(true);
-    }
-    ctx.say_ephemeral("Det här kommandot är bara för Harrys eget folk. Ut med dig.")
-        .await
-        .context(SendMessageSnafu)?;
-    Ok(false)
-}
-
 /// Tests for the voice-resolution and autocomplete helpers.
 #[cfg(test)]
 mod tests {
-    use super::{Reading, is_member_of_any, reading_candidates, resolve_reading, tagged_spoiler};
+    use super::{Reading, reading_candidates, resolve_reading, tagged_spoiler};
     use crate::tts::{TtsSettings, VoiceEntry};
 
     /// The spoiler is shown, wrapped in Discord's markers, only when the spoken
@@ -222,35 +191,6 @@ mod tests {
             spoilered.chars().count(),
             2000,
             "the text fills exactly the content limit, markers included"
-        );
-    }
-
-    /// A user found in at least one guild is granted access, including when the
-    /// successful lookup is not the first one checked.
-    #[test]
-    fn is_member_of_any_grants_on_any_success() {
-        let single: [Result<(), ()>; 1] = [Ok(())];
-        assert!(
-            is_member_of_any(single),
-            "a single successful lookup grants access"
-        );
-        let later: [Result<(), ()>; 2] = [Err(()), Ok(())];
-        assert!(
-            is_member_of_any(later),
-            "a success after an earlier failure still grants access"
-        );
-    }
-
-    /// A user found in none of the guilds, and the empty case where the bot is in
-    /// no guilds, are both denied so the gate fails closed.
-    #[test]
-    fn is_member_of_any_denies_without_success() {
-        let none: [Result<(), ()>; 2] = [Err(()), Err(())];
-        assert!(!is_member_of_any(none), "all lookups failing denies access");
-        let empty: [Result<(), ()>; 0] = [];
-        assert!(
-            !is_member_of_any(empty),
-            "no guilds to be a member of denies access"
         );
     }
 

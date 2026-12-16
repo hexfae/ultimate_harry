@@ -17,8 +17,8 @@ limit)
 - Optional per-model provider pinning, to force a specific OpenRouter endpoint
 - TTS via ElevenLabs V4 API (V2 opt-in per voice)
 - Automatically adds ElevenLabs audio tags (e.g. `[laughs]`, `[angry]`)
-- User-installable TTS command, for doing TTS anywhere
 - Dubbing audio and video into another voice, via ElevenLabs Voice Changer V2
+- User-installable TTS and dubbing commands, for using them anywhere
 - Text streaming (1s intervals, due to Discord's rate limits)
 - Fun statistics, per user/character
 - On models without vision/hearing, hand off to a capable model that describes
@@ -112,7 +112,7 @@ choose automatic to have it automatically pick one (or multiple, if applicable).
 On the Discord side, there is no form of authentication or permission checks,
 so everyone can run every command, and can view all settings (besides API keys,
 which are redacted), EXCEPT users must share a server with the bot to run
-`/säg`.
+`/säg` and `/dubba`.
 
 On the server side, everything is stored in plain text (however not
 world-readable, i.e. `600`). Characters, chats, configuration, and users are
