@@ -1,22 +1,28 @@
 //! The LLM manager for generating responses from AI models.
 
 mod completions;
+mod routing;
 mod settings;
 
 use crate::constants::MAX_TOKENS;
 use crate::models::message::{AttachmentMode, Message as ChatMessage};
+use crate::util::report_error;
+use jiff::Timestamp;
 use miette::Diagnostic;
 use rig::{
-    agent::{AgentBuilder, StreamingResult},
+    agent::{AgentBuilder, CompletionCall, StreamingResult},
     http_client::Error as RigError,
     message::Message,
     providers::openrouter::{Client, CompletionModel},
     streaming::StreamingChat as _,
 };
 use snafu::{ResultExt as _, Snafu};
+use tracing::{info, warn};
 
-use completions::fields_insert_reasoning_off;
 pub use completions::{VoiceChoice, fetch_audio_base64, matching_model_ids, model_catalog};
+use completions::{fields_insert_providers, fields_insert_reasoning_off};
+pub use routing::Generation;
+use routing::{Endpoint, Request};
 pub use settings::{CharacterModelSettings, ModelOverrides, ModelSettings};
 
 /// The closing instruction every reply request ends with, unless the caller
@@ -35,13 +41,67 @@ pub type ReplyStream = StreamingResult;
 pub struct LlmManager {
     /// The settings used for the AI model.
     settings: ModelSettings,
+    /// The providers to try for a reply, best first. `OpenRouter` picks one
+    /// itself while this is empty.
+    route: Vec<Endpoint>,
 }
 
 impl LlmManager {
     /// Creates a new LLM manager with the given settings.
     #[must_use]
     pub const fn new(settings: ModelSettings) -> Self {
-        Self { settings }
+        Self {
+            settings,
+            route: Vec::new(),
+        }
+    }
+
+    /// Picks the providers to send the next reply to, for a prompt of `prompt`
+    /// tokens written for `character`, in a conversation whose replies were
+    /// generated as `generations` tells.
+    ///
+    /// Picking one only saves money and time, so a failed lookup leaves it to
+    /// `OpenRouter`.
+    ///
+    /// Exempt from mutation testing: it is a live lookup, and the pick itself is
+    /// [`routing::route`], which is tested.
+    #[mutants::skip]
+    pub async fn choose_providers(
+        &mut self,
+        generations: &[Generation],
+        character: &str,
+        prompt: u32,
+    ) {
+        let endpoints = match self.endpoints().await {
+            Ok(endpoints) => endpoints,
+            Err(why) => {
+                warn!("could not look up the model's providers, leaving the pick to OpenRouter");
+                report_error(why);
+                return;
+            }
+        };
+        let request = Request {
+            model: &self.settings.model,
+            character,
+            prompt,
+        };
+        self.route = routing::route(&endpoints, generations, request, Timestamp::now());
+        if let Some(best) = self.route.first() {
+            info!("sending {} to {}", self.settings.model, best.tag());
+        }
+    }
+
+    /// Describes a reply `character` just got from this manager, where `finished`
+    /// is the model's closing report, if the reply got that far.
+    #[must_use]
+    pub fn generation(&self, character: &str, finished: Option<&CompletionCall>) -> Generation {
+        routing::generation(
+            &self.route,
+            &self.settings.model,
+            character,
+            finished,
+            Timestamp::now(),
+        )
     }
 
     /// Returns a stream of responses from the AI model.
@@ -74,6 +134,7 @@ impl LlmManager {
         // and reserves that many output tokens against the balance.
         let mut params = serde_json::json!({ "max_tokens": MAX_TOKENS });
         fields_insert_reasoning_off(&mut params, self.reasoning_mandatory().await);
+        fields_insert_providers(&mut params, &self.route);
         let agent = builder.additional_params(params).build();
 
         Ok(agent
@@ -108,7 +169,17 @@ pub enum LlmError {
         /// The source of the error.
         source: reqwest::Error,
     },
-    /// `OpenRouter` answered a chat-completions request with an error status.
+    /// Failed to list the providers serving a model.
+    #[snafu(display("Kunde inte hämta modellens leverantörer från OpenRouter"))]
+    #[diagnostic(
+        help("Kontrollera din internetanslutning och OpenRouter-status."),
+        code(llm::list_endpoints)
+    )]
+    ListEndpoints {
+        /// The source of the error.
+        source: reqwest::Error,
+    },
+    /// `OpenRouter` answered a request with an error status.
     #[snafu(display("OpenRouter svarade med felkod {status}: {message}"))]
     #[diagnostic(
         help("Kontrollera att API-nyckeln och modellen är giltiga och att saldot räcker."),
@@ -211,6 +282,7 @@ impl LlmError {
     pub const fn retryable(&self) -> bool {
         match self {
             Self::ListModels { .. }
+            | Self::ListEndpoints { .. }
             | Self::DescribeImage { .. }
             | Self::EmptyDescription { .. }
             | Self::FetchAudio { .. }

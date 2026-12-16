@@ -134,6 +134,20 @@ impl History {
     }
 }
 
+/// Roughly how many tokens `context` takes up in a prompt.
+#[must_use]
+pub fn estimated_tokens(context: &[Message]) -> u32 {
+    let chars = context
+        .iter()
+        .map(estimated_size)
+        .fold(0, usize::saturating_add);
+    u64::try_from(chars)
+        .map(|count| count.div_ceil(CHARS_PER_TOKEN))
+        .ok()
+        .and_then(|tokens| u32::try_from(tokens).ok())
+        .unwrap_or(u32::MAX)
+}
+
 /// How many characters `message` adds to a prompt, as its transcript renders it.
 fn estimated_size(message: &Message) -> usize {
     message.transcript().chars().count()
@@ -162,7 +176,7 @@ fn newest_within(messages: &[Message], room: usize) -> &[Message] {
 mod tests {
     use super::{
         BEGIN_EXAMPLE_MESSAGES, BEGIN_MESSAGE, CHARS_PER_TOKEN, SYSTEM_MESSAGE, estimated_size,
-        newest_within, scaffolding,
+        estimated_tokens, newest_within, scaffolding,
     };
     use crate::constants::MAX_TOKENS;
     use crate::models::{character::Character, history::History, message::Message};
@@ -421,5 +435,19 @@ mod tests {
                 .any(|message| first_part_content(message) == BEGIN_EXAMPLE_MESSAGES),
             "the example messages are introduced by their marker"
         );
+    }
+
+    /// A prompt is estimated at a token per few characters of its transcript,
+    /// rounded up.
+    #[test]
+    fn estimated_tokens_counts_the_transcript() {
+        let context = [Message::new_user("hej"), Message::new_assistant("hej då")];
+        // "user: hej" and "assistant: hej då" are 26 characters together
+        assert_eq!(
+            CHARS_PER_TOKEN, 3,
+            "the expected estimate follows from this"
+        );
+        assert_eq!(estimated_tokens(&context), 9, "26 characters round up");
+        assert_eq!(estimated_tokens(&[]), 0, "an empty prompt has no tokens");
     }
 }

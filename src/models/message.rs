@@ -4,6 +4,7 @@
 //! [`crate::models::history`]); a message's ID is the Discord message ID when it came from a user,
 //! otherwise a generated ULID.
 
+use crate::llm::Generation;
 use bon::Builder;
 use core::time::Duration;
 use nonempty::NonEmpty;
@@ -42,6 +43,8 @@ pub struct Message {
     parts: Parts,
     /// If Some, the time it took to generate this message.
     elapsed: Option<Duration>,
+    /// How this message was generated, if it is a reply an LLM finished.
+    generation: Option<Generation>,
     /// Previous revisions of this message, created when edited.
     #[builder(default)]
     revisions: Vec<Revision>,
@@ -247,6 +250,17 @@ impl Message {
     #[must_use]
     pub const fn time_taken(&self) -> Option<Duration> {
         self.elapsed
+    }
+
+    /// Returns how this message was generated, if it is a reply an LLM finished.
+    #[must_use]
+    pub const fn generation(&self) -> Option<&Generation> {
+        self.generation.as_ref()
+    }
+
+    /// Sets how this message was generated.
+    pub fn set_generation(&mut self, generation: Option<Generation>) {
+        self.generation = generation;
     }
 
     /// Renders the chosen revision as plain text, one `role: content` line per

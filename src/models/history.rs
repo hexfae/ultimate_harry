@@ -34,6 +34,7 @@ use serenity::all::{MessageId, UserId};
 
 use crate::{
     constants::CHARACTER_LIMIT,
+    llm::Generation,
     models::{
         character::Character,
         message::{DescribedAttachment, Message},
@@ -44,6 +45,8 @@ use crate::{
 
 mod context;
 mod render;
+
+pub use context::estimated_tokens;
 
 /// A log of messages between the user and a character.
 ///
@@ -279,6 +282,25 @@ impl History {
         }
     }
 
+    /// Sets how the current choice was generated.
+    pub fn set_current_generation(&mut self, generation: Option<Generation>) {
+        if let Some(choice) = self.choices.get_mut(self.current) {
+            choice.set_generation(generation);
+        }
+    }
+
+    /// Returns how the replies of this conversation were generated, in no
+    /// particular order.
+    #[must_use]
+    pub fn generations(&self) -> Vec<Generation> {
+        self.previous
+            .iter()
+            .chain(&self.choices)
+            .filter_map(Message::generation)
+            .cloned()
+            .collect()
+    }
+
     /// Pushes the chosen reply into the context, unless it has nothing to say.
     ///
     /// An empty chosen reply (the "skip the greeting" choice) is left out so the next message
@@ -393,10 +415,12 @@ impl From<(&Character, MessageId)> for History {
 mod tests {
     use super::{History, StoredHistory};
     use crate::constants::CHARACTER_LIMIT;
+    use crate::llm::Generation;
     use crate::models::{
         character::Character,
         message::{DescribedAttachment, Message, Role},
     };
+    use jiff::Timestamp;
     use nonempty::NonEmpty;
     use serenity::all::{MessageId, UserId};
 
@@ -514,6 +538,32 @@ mod tests {
             .character("character-id")
             .choices(NonEmpty::new(reply))
             .build()
+    }
+
+    /// The generations of a conversation are those of its context and of every
+    /// choice, skipping the messages no LLM wrote.
+    #[test]
+    fn generations_cover_the_context_and_the_choices() {
+        let by = |provider: &str| Generation {
+            model: "vendor/model".to_owned(),
+            character: "character-id".to_owned(),
+            provider: Some(provider.to_owned()),
+            at: Timestamp::UNIX_EPOCH,
+            tokens: None,
+        };
+        let mut answered = history_with_reply("first");
+        answered.set_current_generation(Some(by("context")));
+        answered.begin_new_turn(Message::new_user("hello"));
+        answered.set_choices(Message::new_assistant("second"));
+        answered.set_current_generation(Some(by("first choice")));
+        answered.push_choice(Message::new_assistant("third"));
+        answered.set_current_generation(Some(by("second choice")));
+        answered.push_choice(Message::new_assistant(""));
+        assert_eq!(
+            answered.generations(),
+            [by("context"), by("first choice"), by("second choice")],
+            "each generated reply is listed once"
+        );
     }
 
     /// The edit modal is pre-filled with the chosen reply's full content, including every line,

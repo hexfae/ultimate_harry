@@ -24,8 +24,8 @@ use tracing::warn;
 use super::{
     AddTagsSnafu, AssignVoicesSnafu, DescribeImageSnafu, EmptyDescriptionSnafu, EmptyTagsSnafu,
     EmptyTranscriptionSnafu, EmptyVoicesSnafu, FetchAudioHttpSnafu, FetchAudioSnafu, HttpSnafu,
-    ListModelsSnafu, LlmError, LlmManager, NoAudioModelSnafu, NoVisionModelSnafu,
-    TranscribeAudioSnafu,
+    ListEndpointsSnafu, ListModelsSnafu, LlmError, LlmManager, NoAudioModelSnafu,
+    NoVisionModelSnafu, TranscribeAudioSnafu, routing::Endpoint,
 };
 
 /// The `OpenRouter` endpoint listing every available model and its capabilities.
@@ -123,6 +123,48 @@ impl LlmManager {
                 false
             }
         }
+    }
+
+    /// Returns the providers serving the active model, from the process-wide cache
+    /// when fresh.
+    ///
+    /// The request carries the API key, since `OpenRouter` leaves out the latency
+    /// and throughput measurements without one.
+    ///
+    /// Exempt from mutation testing: past the cache it is a live `OpenRouter`
+    /// request, and the cache lookup is [`cached_endpoints`], which is tested.
+    #[mutants::skip]
+    pub(super) async fn endpoints(&self) -> Result<Vec<Endpoint>, LlmError> {
+        let model = &self.settings.model;
+        let now = Instant::now();
+        if let Some(cached) = cached_endpoints(&ENDPOINTS_CACHE, model, now) {
+            return Ok(cached);
+        }
+        let response = http()
+            .get(format!("{MODELS_URL}/{model}/endpoints"))
+            .bearer_auth(&self.settings.api_key)
+            .timeout(ENDPOINTS_TIMEOUT)
+            .send()
+            .await
+            .context(ListEndpointsSnafu)?;
+        let status = response.status();
+        if !status.is_success() {
+            let error_body = response.text().await.unwrap_or_default();
+            return HttpSnafu {
+                status: status.as_u16(),
+                message: api_error_message(&error_body),
+            }
+            .fail();
+        }
+        let listing = response
+            .json::<EndpointsResponse>()
+            .await
+            .context(ListEndpointsSnafu)?;
+        let endpoints = listing.data.endpoints;
+        if let Ok(mut locked) = ENDPOINTS_CACHE.lock() {
+            locked.insert(model.clone(), Fetched::new(endpoints.clone(), now));
+        }
+        Ok(endpoints)
     }
 
     /// POSTs `body` to the `OpenRouter` chat-completions endpoint and parses the
@@ -325,7 +367,17 @@ fn parse_dialogue_turns(content: &str) -> Option<Vec<DialogueTurn>> {
 ///
 /// Long enough that autocomplete is not a request per keystroke, short enough
 /// that a model released while the bot runs shows up without a restart.
-const CACHE_LIFETIME: Duration = Duration::from_hours(1);
+const CATALOG_LIFETIME: Duration = Duration::from_hours(1);
+
+/// How long a fetched list of providers is served from its cache before it is
+/// fetched again.
+///
+/// Their measurements cover the last half hour, so they hardly change within
+/// this time.
+const ENDPOINTS_LIFETIME: Duration = Duration::from_mins(5);
+
+/// How long to wait for the list of providers before replying without it.
+const ENDPOINTS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A cached value and when it was fetched.
 #[derive(Clone)]
@@ -342,18 +394,18 @@ impl<T: Clone> Fetched<T> {
         Self { at, value }
     }
 
-    /// The value, unless it is older than [`CACHE_LIFETIME`] at `now`.
-    fn fresh(&self, now: Instant) -> Option<T> {
-        (now.saturating_duration_since(self.at) < CACHE_LIFETIME).then(|| self.value.clone())
+    /// The value, unless it has reached `lifetime` at `now`.
+    fn fresh(&self, now: Instant, lifetime: Duration) -> Option<T> {
+        (now.saturating_duration_since(self.at) < lifetime).then(|| self.value.clone())
     }
 }
 
 /// Process-wide cache of the `OpenRouter` model catalog, so the model list is fetched at most
-/// once per [`CACHE_LIFETIME`]. Empty until the first successful fetch.
+/// once per [`CATALOG_LIFETIME`]. Empty until the first successful fetch.
 static CATALOG_CACHE: Mutex<Option<Fetched<Vec<ModelEntry>>>> = Mutex::new(None);
 
 /// The `OpenRouter` model catalog, fetched on the first call and served from the process-wide
-/// cache until it is [`CACHE_LIFETIME`] old. Backs both the modality probing and the model-id
+/// cache until it is [`CATALOG_LIFETIME`] old. Backs both the modality probing and the model-id
 /// autocomplete.
 ///
 /// Exempt from mutation testing: past the cache it is a live `OpenRouter`
@@ -387,8 +439,23 @@ fn cached_catalog(
     let locked = slot.lock().ok()?;
     locked
         .as_ref()?
-        .fresh(now)
+        .fresh(now, CATALOG_LIFETIME)
         .filter(|models| !models.is_empty())
+}
+
+/// Process-wide cache of model id to the providers serving it.
+static ENDPOINTS_CACHE: LazyLock<Mutex<HashMap<String, Fetched<Vec<Endpoint>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The providers of `model` cached in `slot`, unless they are missing or stale at
+/// `now`.
+fn cached_endpoints(
+    slot: &Mutex<HashMap<String, Fetched<Vec<Endpoint>>>>,
+    model: &str,
+    now: Instant,
+) -> Option<Vec<Endpoint>> {
+    let locked = slot.lock().ok()?;
+    locked.get(model)?.fresh(now, ENDPOINTS_LIFETIME)
 }
 
 /// Process-wide cache of attachment URL to its base64 encoding, so a voice message is downloaded
@@ -452,6 +519,21 @@ pub(super) fn fields_insert_reasoning_off(body: &mut serde_json::Value, mandator
 fn fields_insert_max_tokens(body: &mut serde_json::Value) {
     if let Some(fields) = body.as_object_mut() {
         fields.insert("max_tokens".to_owned(), serde_json::json!(MAX_TOKENS));
+    }
+}
+
+/// Asks for the endpoints of `route` in their order, with any other provider as a
+/// last resort, unless the route is empty.
+pub(super) fn fields_insert_providers(body: &mut serde_json::Value, route: &[Endpoint]) {
+    if route.is_empty() {
+        return;
+    }
+    if let Some(fields) = body.as_object_mut() {
+        let order: Vec<&str> = route.iter().map(Endpoint::tag).collect();
+        fields.insert(
+            "provider".to_owned(),
+            serde_json::json!({ "order": order, "allow_fallbacks": true }),
+        );
     }
 }
 
@@ -584,6 +666,20 @@ struct Architecture {
     input_modalities: Vec<String>,
 }
 
+/// The subset of a model's endpoint listing we care about.
+#[derive(Deserialize)]
+struct EndpointsResponse {
+    /// The model and the providers serving it.
+    data: EndpointsData,
+}
+
+/// One model's endpoint listing.
+#[derive(Deserialize)]
+struct EndpointsData {
+    /// The providers currently serving the model.
+    endpoints: Vec<Endpoint>,
+}
+
 /// A model's reasoning metadata, describing whether reasoning can be turned off.
 #[derive(Clone, Default, Deserialize)]
 struct Reasoning {
@@ -619,33 +715,39 @@ struct ChatMessageContent {
 #[cfg(test)]
 mod tests {
     use super::{
-        Architecture, CACHE_LIFETIME, ChatResponse, Fetched, MAX_MODEL_CHOICES, ModelEntry,
-        ModelsResponse, Reasoning, api_error_message, cached_catalog, extract_description,
+        Architecture, CATALOG_LIFETIME, ChatResponse, ENDPOINTS_LIFETIME, EndpointsResponse,
+        Fetched, MAX_MODEL_CHOICES, ModelEntry, ModelsResponse, Reasoning, api_error_message,
+        cached_catalog, cached_endpoints, extract_description, fields_insert_providers,
         fields_insert_reasoning_off, matching_model_ids, model_context_length,
         model_reasoning_mandatory, model_supports_modality, parse_dialogue_turns,
     };
     use core::time::Duration;
+    use std::collections::HashMap;
     use std::sync::Mutex;
     use std::time::Instant;
 
-    /// A cached value is served until it is [`CACHE_LIFETIME`] old, then
-    /// refetched.
+    /// A cached value is served until it has reached its lifetime, then refetched.
     #[test]
     fn a_cached_value_expires_after_its_lifetime() {
         let fetched_at = Instant::now();
         let fetched = Fetched::new(7_u8, fetched_at);
-        let just_before = CACHE_LIFETIME
+        let lifetime = Duration::from_mins(1);
+        let just_before = lifetime
             .checked_sub(Duration::from_secs(1))
             .and_then(|age| fetched_at.checked_add(age));
-        let at_expiry = fetched_at.checked_add(CACHE_LIFETIME);
-        assert_eq!(fetched.fresh(fetched_at), Some(7), "a new value is served");
+        let at_expiry = fetched_at.checked_add(lifetime);
         assert_eq!(
-            just_before.and_then(|now| fetched.fresh(now)),
+            fetched.fresh(fetched_at, lifetime),
+            Some(7),
+            "a new value is served"
+        );
+        assert_eq!(
+            just_before.and_then(|now| fetched.fresh(now, lifetime)),
             Some(7),
             "a value just short of its lifetime is served"
         );
         assert_eq!(
-            at_expiry.and_then(|now| fetched.fresh(now)),
+            at_expiry.and_then(|now| fetched.fresh(now, lifetime)),
             None,
             "a value at its lifetime is refetched"
         );
@@ -951,7 +1053,7 @@ mod tests {
     #[test]
     fn cached_catalog_serves_only_a_fresh_non_empty_catalog() {
         let now = Instant::now();
-        let later = now.checked_add(CACHE_LIFETIME);
+        let later = now.checked_add(CATALOG_LIFETIME);
         let empty: Mutex<Option<Fetched<Vec<ModelEntry>>>> = Mutex::new(None);
         assert!(
             cached_catalog(&empty, now).is_none(),
@@ -974,6 +1076,69 @@ mod tests {
         assert!(
             cached_catalog(&blank, now).is_none(),
             "an empty catalog is refetched rather than served"
+        );
+    }
+
+    /// A listing of two providers, in the shape `OpenRouter` answers with.
+    const LISTING: &str = r#"{"data":{"id":"vendor/model","endpoints":[
+        {"tag":"baidu/fp8","provider_name":"Baidu","context_length":131072,"status":0,
+         "pricing":{"prompt":"0.00000028","completion":"0.00000042","input_cache_read":"0.000000028","discount":0},
+         "latency_last_30m":{"p50":812,"p75":1100,"p90":1900,"p99":4000},
+         "throughput_last_30m":{"p50":41.5,"p75":50,"p90":60,"p99":80},"uptime_last_30m":99.2},
+        {"tag":"wafer","provider_name":"Wafer","context_length":131072,"status":0,
+         "pricing":{"prompt":"0.0000003","completion":"0.0000005"},
+         "latency_last_30m":null,"throughput_last_30m":null,"uptime_last_30m":null}
+    ]}}"#;
+
+    /// The endpoints cache serves a fresh listing for the model asked about.
+    #[test]
+    fn cached_endpoints_serves_a_fresh_listing_per_model() {
+        let endpoints = serde_json::from_str::<EndpointsResponse>(LISTING)
+            .map_or_default(|listing| listing.data.endpoints);
+        assert_eq!(endpoints.len(), 2, "the listing parses");
+        let now = Instant::now();
+        let slot = Mutex::new(HashMap::from([(
+            "vendor/model".to_owned(),
+            Fetched::new(endpoints, now),
+        )]));
+        assert_eq!(
+            cached_endpoints(&slot, "vendor/model", now).map(|found| found.len()),
+            Some(2),
+            "the cached model's listing is served"
+        );
+        assert!(
+            cached_endpoints(&slot, "vendor/other", now).is_none(),
+            "another model is not"
+        );
+        assert!(
+            now.checked_add(ENDPOINTS_LIFETIME)
+                .is_some_and(|stale| cached_endpoints(&slot, "vendor/model", stale).is_none()),
+            "a stale listing is refetched"
+        );
+    }
+
+    /// A route is sent as the order to try its providers in, and without one the
+    /// pick is left to `OpenRouter`.
+    #[test]
+    fn fields_insert_providers_sends_the_route_in_order() {
+        let route = serde_json::from_str::<EndpointsResponse>(LISTING)
+            .map_or_default(|listing| listing.data.endpoints);
+        let mut routed = serde_json::json!({ "model": "vendor/model" });
+        fields_insert_providers(&mut routed, &route);
+        assert_eq!(
+            routed.get("provider"),
+            Some(&serde_json::json!({
+                "order": ["baidu/fp8", "wafer"],
+                "allow_fallbacks": true,
+            })),
+            "the providers are tried in the route's order"
+        );
+
+        let mut unrouted = serde_json::json!({ "model": "vendor/model" });
+        fields_insert_providers(&mut unrouted, &[]);
+        assert!(
+            unrouted.get("provider").is_none(),
+            "an empty route sends no preference"
         );
     }
 }

@@ -13,7 +13,8 @@ limit)
 - Everything configured via slash commands
 - Multiple users in a conversation
 - Multiple characters in a conversation
-- Model support from OpenRouter
+- Model support from OpenRouter, automatically picking the provider with the best
+balance of price and speed
 - TTS via ElevenLabs V4 API (V2 opt-in per voice)
 - Automatically adds ElevenLabs audio tags (e.g. `[laughs]`, `[angry]`)
 - Dubbing audio and video into another voice, via ElevenLabs Voice Changer V2
@@ -60,6 +61,11 @@ Optional settings are removed by passing `ingen` as their value: the vision
 model and audio model in `/modell`, the model in `/gubbe modell`, the default
 voice and tag model in `/tal`, and a character's voice and color in `/gubbe
 röst` and `/gubbe färg`.
+
+The OpenRouter provider is picked for every reply, weighing its expected cost and
+time equally. A conversation stays with the provider that has it cached, unless
+another one is the better pick even without a cache, or an hour has passed since
+the last reply.
 
 Create, view, and delete voices with `/röst {skapa,visa,döda}` (create them on
 the ElevenLabs website first). Set a character's default voice with `/gubbe

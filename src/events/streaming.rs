@@ -18,11 +18,11 @@ use crate::{
     database::Database,
     error::{AppError, EditMessageSnafu, StreamingSnafu},
     error_display::error_message_edit,
-    llm::{LlmManager, ReplyStream},
+    llm::{Generation, LlmManager, ReplyStream},
     media::resolve_attachments,
     models::{
         character::Character,
-        history::History,
+        history::{History, estimated_tokens},
         message::{AttachmentMode, Message as ChatMessage},
     },
     util::{report_error, truncate_to_chars},
@@ -82,6 +82,8 @@ pub struct Reply {
     /// Whether this is a genuine model reply rather than a timeout/error/gave-up
     /// sentinel; sentinel replies are not counted into generation stats.
     pub complete: bool,
+    /// How the reply was generated, unless nothing was.
+    pub generation: Option<Generation>,
 }
 
 impl Reply {
@@ -224,6 +226,7 @@ pub trait ReplySink {
             // every other failure is stored as the sentinel and marked an error
             if complete || !self.keeps_reply_on_failure() {
                 self.store_choice(reply.text, elapsed);
+                self.history().set_current_generation(reply.generation);
                 self.before_persist();
                 if !complete {
                     self.history().set_current_choice_error();
@@ -237,18 +240,26 @@ pub trait ReplySink {
 
 /// Prepares the LLM request for a reply: builds the requester from the
 /// character's resolved model settings, assembles the conversation context
-/// (trimmed to the model's context window), and resolves how attachments are
-/// sent (describing and caching images when the model lacks vision). Borrows the history mutably only for the duration of
+/// (trimmed to the model's context window), resolves how attachments are sent
+/// (describing and caching images when the model lacks vision), and picks the
+/// providers to ask. Borrows the history mutably only for the duration of
 /// attachment resolution, so the caller can hand it to a [`ReplySink`] after.
 async fn prepare_request(
     db: &Database,
     character: &Character,
     history: &mut History,
 ) -> AppResult<(LlmManager, Vec<ChatMessage>, AttachmentMode)> {
-    let requester = LlmManager::new(db.resolved_model_settings(character).await);
+    let mut requester = LlmManager::new(db.resolved_model_settings(character).await);
     let window = requester.context_window().await;
     let mut context = history.build_context_within(character, window);
     let mode = resolve_attachments(&requester, history, &mut context).await;
+    requester
+        .choose_providers(
+            &history.generations(),
+            history.character(),
+            estimated_tokens(&context),
+        )
+        .await;
     Ok((requester, context, mode))
 }
 
@@ -307,6 +318,7 @@ async fn finalize_failed<S: ReplySink + Send>(sink: S) -> AppResult {
         text: ERROR_MESSAGE.to_owned(),
         output_tokens: 0,
         complete: false,
+        generation: None,
     };
     sink.finalize(reply, Duration::ZERO).await
 }
@@ -366,6 +378,9 @@ async fn start_stream(
 ///
 /// Cancelling `token` (via the Stop button) ends the stream immediately, keeping
 /// whatever has streamed so far as a genuine reply.
+///
+/// Exempt from mutation testing: it consumes a live `OpenRouter` stream.
+#[mutants::skip]
 #[expect(
     clippy::cognitive_complexity,
     reason = "the select loop, retry/timeout/limit handling and their logging are one cohesive flow that the module deliberately keeps together"
@@ -380,11 +395,12 @@ async fn stream_into<S: ReplySink + Send>(
     sink: &mut S,
 ) -> AppResult<Reply> {
     let mut total = String::new();
-    let mut output_tokens: u64 = 0;
+    let mut finished;
     let mut attempt: u32 = 0;
     let mut complete = true;
     'attempts: loop {
         attempt = attempt.saturating_add(1);
+        finished = None;
         let mut stream =
             match start_stream(requester, context, prompt.clone(), mode, start, token).await {
                 StreamStart::Started(stream) => stream,
@@ -438,9 +454,7 @@ async fn stream_into<S: ReplySink + Send>(
                                 break 'attempts;
                             }
                         }
-                        Some(MultiTurnStreamItem::FinalResponse(final_response)) => {
-                            output_tokens = final_response.usage().output_tokens;
-                        }
+                        Some(MultiTurnStreamItem::CompletionCall(call)) => finished = Some(call),
                         Some(_) => {},
                         None => break,
                     }
@@ -482,10 +496,14 @@ async fn stream_into<S: ReplySink + Send>(
 
     // discord rejects a text display that holds only whitespace, so the
     // surrounding blanks never reach the rendered reply
+    let text = total.trim().to_owned();
+    let generation = (complete && !text.is_empty())
+        .then(|| requester.generation(sink.history().character(), finished.as_ref()));
     Ok(Reply {
-        text: total.trim().to_owned(),
-        output_tokens,
+        text,
+        output_tokens: finished.map_or(0, |call| call.usage.output_tokens),
         complete,
+        generation,
     })
 }
 
@@ -504,11 +522,12 @@ mod tests {
         ERROR_MESSAGE, GAVE_UP_MESSAGE, Reply, ReplySink, combine_continuation, finalize_failed,
     };
     use crate::AppResult;
-    use crate::llm::{LlmManager, ModelSettings};
+    use crate::llm::{Generation, LlmManager, ModelSettings};
     use crate::models::history::History;
     use crate::models::message::{AttachmentMode, Message};
     use core::future::ready;
     use core::time::Duration;
+    use jiff::Timestamp;
     use nonempty::NonEmpty;
     use serenity::all::MessageId;
 
@@ -607,6 +626,7 @@ mod tests {
             text: "  hej  på  dig ".to_owned(),
             output_tokens: 7,
             complete: true,
+            generation: None,
         };
         assert_eq!(
             reply.counts(),
@@ -617,6 +637,7 @@ mod tests {
             text: String::new(),
             output_tokens: u64::MAX,
             complete: true,
+            generation: None,
         };
         assert_eq!(
             huge.counts(),
@@ -641,6 +662,7 @@ mod tests {
             text: "oops".to_owned(),
             output_tokens: 0,
             complete: false,
+            generation: None,
         };
         let finalized = sink.finalize(reply, Duration::from_secs(1)).await;
 
@@ -678,10 +700,18 @@ mod tests {
             keep_on_failure: false,
         };
 
+        let generation = Generation {
+            model: "vendor/model".to_owned(),
+            character: "character-id".to_owned(),
+            provider: Some("vendor/fp8".to_owned()),
+            at: Timestamp::UNIX_EPOCH,
+            tokens: None,
+        };
         let reply = Reply {
             text: "hej hej".to_owned(),
             output_tokens: 4,
             complete: true,
+            generation: Some(generation.clone()),
         };
         let finalized = sink.finalize(reply, Duration::from_secs(1)).await;
 
@@ -694,6 +724,11 @@ mod tests {
             records.persisted,
             Some(((2, 4), true)),
             "a genuine reply persists as complete with its word and token counts"
+        );
+        assert_eq!(
+            history.chosen_message().generation(),
+            Some(&generation),
+            "how the reply was generated is kept on its choice"
         );
         assert_eq!(
             records.rendered, 2,
@@ -717,6 +752,7 @@ mod tests {
             text: "ett riktigt svar".to_owned(),
             output_tokens: 3,
             complete: true,
+            generation: None,
         };
         let finalized = sink.finalize(reply, Duration::from_secs(1)).await;
 
@@ -799,6 +835,7 @@ mod tests {
             text: GAVE_UP_MESSAGE.to_owned(),
             output_tokens: 0,
             complete: false,
+            generation: None,
         };
         let finalized = sink.finalize(reply, Duration::from_secs(1)).await;
 
