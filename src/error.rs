@@ -6,7 +6,8 @@ use rig::agent::StreamingError;
 use snafu::{Location, Snafu};
 
 use crate::{
-    database::DatabaseError, events::interaction::UnknownInteraction, llm::LlmError, tts::TtsError,
+    database::DatabaseError, dub::DubError, events::interaction::UnknownInteraction, llm::LlmError,
+    tts::TtsError,
 };
 
 /// The central error type for the entire bot.
@@ -112,6 +113,12 @@ pub enum AppError {
         /// The source of the error.
         source: TtsError,
     },
+    /// Dubbing a file failed.
+    #[snafu(transparent)]
+    Dub {
+        /// The source of the error.
+        source: DubError,
+    },
     /// Streaming a reply failed.
     #[snafu(display("Kunde inte strömma svaret"))]
     Streaming {
@@ -165,6 +172,7 @@ impl AppError {
             Self::Database { source } => source.retryable(),
             Self::Llm { source } => source.retryable(),
             Self::Tts { source } => source.retryable(),
+            Self::Dub { source } => source.retryable(),
             Self::SendMessage { .. }
             | Self::SendResponse { .. }
             | Self::EditResponse { .. }
@@ -192,6 +200,7 @@ impl Diagnostic for AppError {
             }
             Self::Llm { source, .. } => return source.code(),
             Self::Tts { source, .. } => return source.code(),
+            Self::Dub { source } => return source.code(),
             Self::SendMessage { location, .. } => ("send_message", location),
             Self::EditMessage { location, .. } => ("edit_message", location),
             Self::RetrieveMessage { location, .. } => ("retrieve_message", location),
@@ -234,6 +243,7 @@ impl Diagnostic for AppError {
             Self::Llm { source } => source.help(),
             Self::Streaming { .. } => Some(Box::new("Förmodligen ett fel hos OpenRouter.")),
             Self::Tts { source } => source.help(),
+            Self::Dub { source } => source.help(),
             Self::RegisterCommand { .. } => Some(Box::new("¯\\_(ツ)_/¯")),
             Self::NoPinChannel { .. } => Some(Box::new("Ställ in en kanal med /fästkanal.")),
         }
@@ -244,9 +254,11 @@ impl Diagnostic for AppError {
 #[cfg(test)]
 mod tests {
     use super::{AppError, RegisterCommandSnafu, SendMessageSnafu};
+    use crate::dub::DubError;
     use crate::events::interaction::InteractionKind;
     use crate::llm::LlmError;
     use crate::tts::TtsError;
+    use miette::Diagnostic as _;
     use snafu::IntoError as _;
     use std::io::Error as IoError;
 
@@ -319,6 +331,27 @@ mod tests {
             }
             .retryable(),
             "a missing API key delegates to permanent"
+        );
+    }
+
+    /// A failed command is logged under its own code, and a wrapped error under
+    /// the code of the error it wraps.
+    #[test]
+    fn codes_name_the_origin_of_the_error() {
+        let code = |error: &AppError| error.code().map(|code| code.to_string());
+        let dub = AppError::Dub {
+            source: DubError::TooLong,
+        };
+        assert_eq!(
+            code(&dub).as_deref(),
+            Some("dub::too_long"),
+            "a wrapped error keeps its own code"
+        );
+        let send = SendMessageSnafu.into_error(serenity::Error::Io(io_error()));
+        assert_eq!(
+            code(&send).as_deref(),
+            Some("error::send_message"),
+            "a direct error is named after the module and variant"
         );
     }
 

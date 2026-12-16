@@ -8,6 +8,7 @@ mod commands;
 mod components;
 mod constants;
 mod database;
+mod dub;
 mod error;
 mod error_display;
 mod events;

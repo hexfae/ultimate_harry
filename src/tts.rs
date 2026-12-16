@@ -3,8 +3,13 @@
 use crate::http::http;
 use crate::models::character::Character;
 use crate::util::unless_cleared;
+use core::time::Duration;
 use jiff::Zoned;
 use miette::Diagnostic;
+use reqwest::{
+    RequestBuilder,
+    multipart::{Form, Part},
+};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt as _, Snafu};
 
@@ -13,6 +18,30 @@ const TTS_URL_BASE: &str = "https://api.elevenlabs.io/v1/text-to-speech/";
 
 /// The `ElevenLabs` text-to-dialogue endpoint, which speaks multiple voices in one request.
 const DIALOGUE_URL: &str = "https://api.elevenlabs.io/v1/text-to-dialogue";
+
+/// The `ElevenLabs` voice-changer endpoint, to which the voice ID is appended.
+const VOICE_CHANGER_URL_BASE: &str = "https://api.elevenlabs.io/v1/voice-changer/";
+
+/// The settings every voice change is requested with. The three strengths are at
+/// their maximum, so that the accent, intonation, and pacing all come from the
+/// target voice rather than from the original speaker.
+const VOICE_CHANGE_FIELDS: [(&str, &str); 5] = [
+    ("model_id", "eleven_voice_changer_v2"),
+    ("remove_background_noise", "true"),
+    ("accent_strength", "1"),
+    ("melody_strength", "1"),
+    ("cadence_strength", "1"),
+];
+
+/// The longest audio `ElevenLabs` changes the voice of in one request, in seconds.
+pub const MAX_VOICE_CHANGE_SECONDS: u32 = 300;
+
+/// How long a voice change may take, which for a long file can be more than the
+/// shared client allows. Discord stops accepting the reply after 15 minutes.
+const VOICE_CHANGE_TIMEOUT: Duration = Duration::from_mins(10);
+
+/// The status `ElevenLabs` puts in the error for audio holding copyrighted music.
+const COPYRIGHTED_STATUS: &str = "copyrighted_material_detected";
 
 /// The `ElevenLabs` endpoint listing the account's available voices.
 const VOICES_URL: &str = "https://api.elevenlabs.io/v1/voices";
@@ -365,6 +394,28 @@ impl TtsManager {
         }
     }
 
+    /// Changes the voice in the FLAC file `audio` to `voice_id`, returning MP3 bytes.
+    /// Fails early with [`TtsError::MissingApiKey`] when no API key is configured,
+    /// like [`synthesize`](Self::synthesize).
+    pub async fn change_voice(&self, audio: Vec<u8>, voice_id: &str) -> Result<Vec<u8>, TtsError> {
+        let file = Part::bytes(audio)
+            .file_name("audio.flac")
+            .mime_str("audio/flac")
+            .context(RequestSnafu)?;
+        let form = VOICE_CHANGE_FIELDS
+            .into_iter()
+            .fold(Form::new().part("audio", file), |form, (name, value)| {
+                form.text(name, value)
+            });
+        self.request_audio(
+            http()
+                .post(format!("{VOICE_CHANGER_URL_BASE}{voice_id}"))
+                .multipart(form)
+                .timeout(VOICE_CHANGE_TIMEOUT),
+        )
+        .await
+    }
+
     /// Lists the voices available on the `ElevenLabs` account, for the voice-ID
     /// autocomplete. Fails early with [`TtsError::MissingApiKey`] when no API
     /// key is configured, like [`synthesize`](Self::synthesize).
@@ -392,32 +443,43 @@ impl TtsManager {
         Ok(parsed.voices)
     }
 
-    /// POSTs `body` to `url` on `ElevenLabs` and returns the MP3 bytes, failing
-    /// early without an API key and validating the response status and that the
-    /// audio is non-empty. Shared by the single-voice and dialogue paths.
+    /// POSTs `body` to `url` on `ElevenLabs` and returns the MP3 bytes. Shared by
+    /// the single-voice and dialogue paths.
     async fn post_audio(&self, url: String, body: serde_json::Value) -> Result<Vec<u8>, TtsError> {
+        self.request_audio(http().post(url).json(&body)).await
+    }
+
+    /// Sends `request` to `ElevenLabs` and returns the MP3 bytes, failing early
+    /// without an API key and validating the response status and that the audio is
+    /// non-empty.
+    async fn request_audio(&self, request: RequestBuilder) -> Result<Vec<u8>, TtsError> {
         if self.settings.api_key.is_empty() {
             return MissingApiKeySnafu.fail();
         }
-        let response = http()
-            .post(url)
+        let response = request
             .header("xi-api-key", &self.settings.api_key)
-            .json(&body)
             .send()
             .await
             .context(RequestSnafu)?;
         let status = response.status();
         if !status.is_success() {
-            return HttpSnafu {
-                status: status.as_u16(),
-            }
-            .fail();
+            let body = response.text().await.unwrap_or_default();
+            return Err(rejection(status.as_u16(), &body));
         }
         let bytes = response.bytes().await.context(RequestSnafu)?.to_vec();
         if bytes.is_empty() {
             return EmptyAudioSnafu.fail();
         }
         Ok(bytes)
+    }
+}
+
+/// The error for a request `ElevenLabs` answered with the failure `status` and `body`.
+fn rejection(status: u16, body: &str) -> TtsError {
+    if body.contains(COPYRIGHTED_STATUS) {
+        TtsError::Copyrighted
+    } else {
+        TtsError::Http { status }
     }
 }
 
@@ -435,12 +497,12 @@ pub fn is_speakable(text: &str) -> bool {
 /// The fallback filename stem when a character's name has nothing filename-safe.
 const FILENAME_FALLBACK: &str = "uppläsning";
 
-/// Builds a filename-safe audio attachment name from the character name and the time
-/// the reading was requested, e.g. `Harry_2026-06-23_1430.mp3`. `when` is expected to
-/// already be in the desired timezone.
-pub fn audio_filename(character_name: &str, when: &Zoned) -> String {
+/// Builds a filename-safe attachment name from the character name, the time the media
+/// was requested, and its file `extension`, e.g. `Harry_2026-06-23_1430.mp3`. `when` is
+/// expected to already be in the desired timezone.
+pub fn media_filename(character_name: &str, when: &Zoned, extension: &str) -> String {
     format!(
-        "{}_{}.mp3",
+        "{}_{}.{extension}",
         sanitize_filename(character_name),
         when.strftime("%Y-%m-%d_%H%M")
     )
@@ -587,7 +649,7 @@ pub enum TtsError {
     )]
     NoVoice,
     /// The request to `ElevenLabs` failed to send or read its response.
-    #[snafu(display("Kunde inte läsa upp svaret"))]
+    #[snafu(display("Kunde inte nå ElevenLabs"))]
     #[diagnostic(
         help("Kontrollera din internetanslutning och ElevenLabs-status."),
         code(tts::request)
@@ -606,6 +668,10 @@ pub enum TtsError {
         /// The HTTP status code returned.
         status: u16,
     },
+    /// `ElevenLabs` recognized copyrighted music in the uploaded audio.
+    #[snafu(display("ElevenLabs kände igen upphovsrättsskyddad musik"))]
+    #[diagnostic(help("Prova en fil utan musik."), code(tts::copyrighted))]
+    Copyrighted,
     /// `ElevenLabs` returned an empty audio body.
     #[snafu(display("ElevenLabs gav inget ljud"))]
     #[diagnostic(help("Prova en annan röst."), code(tts::empty_audio))]
@@ -621,7 +687,7 @@ impl TtsError {
         match self {
             Self::Request { .. } | Self::EmptyAudio => true,
             Self::Http { status } => *status >= 500 || matches!(status, 408 | 429),
-            Self::MissingApiKey | Self::NoVoice => false,
+            Self::MissingApiKey | Self::NoVoice | Self::Copyrighted => false,
         }
     }
 }
@@ -631,8 +697,8 @@ impl TtsError {
 mod tests {
     use super::{
         AvailableVoice, DialoguePlan, DialogueTurn, TtsError, TtsManager, TtsOverrides,
-        TtsSettings, VoiceEntry, VoicesResponse, audio_filename, dialogue_request_body,
-        enforce_allowed_voices, filter_voices, is_speakable, plan_dialogue, tts_request_body,
+        TtsSettings, VoiceEntry, VoicesResponse, dialogue_request_body, enforce_allowed_voices,
+        filter_voices, is_speakable, media_filename, plan_dialogue, rejection, tts_request_body,
         tts_url,
     };
 
@@ -643,8 +709,14 @@ mod tests {
             text: text.to_owned(),
         }
     }
+    use crate::http::http;
     use crate::models::character::Character;
     use serenity::all::UserId;
+    use std::{
+        io::{BufRead as _, BufReader, Write as _},
+        net::TcpListener,
+        thread,
+    };
 
     /// Builds a palette voice entry with the given name and voice ID and no model override.
     fn voice_entry(name: &str, voice_id: &str) -> VoiceEntry {
@@ -1071,7 +1143,7 @@ mod tests {
     /// The filename combines the sanitized character name with the request time,
     /// collapsing unsafe characters and falling back when nothing usable remains.
     #[test]
-    fn audio_filename_combines_name_and_request_time() {
+    fn media_filename_combines_name_request_time_and_extension() {
         use jiff::civil::date;
         let zoned = date(2026, 6, 23).at(14, 30, 0, 0).in_tz("Europe/Stockholm");
         assert!(
@@ -1082,22 +1154,22 @@ mod tests {
             return;
         };
         assert_eq!(
-            audio_filename("Harry", &when),
+            media_filename("Harry", &when, "mp3"),
             "Harry_2026-06-23_1430.mp3",
             "a plain name pairs with the formatted request time"
         );
         assert_eq!(
-            audio_filename("Captain O'Hara!", &when),
-            "Captain_O_Hara_2026-06-23_1430.mp3",
+            media_filename("Captain O'Hara!", &when, "mp4"),
+            "Captain_O_Hara_2026-06-23_1430.mp4",
             "spaces and punctuation collapse to single underscores"
         );
         assert_eq!(
-            audio_filename("Åsa Ö", &when),
+            media_filename("Åsa Ö", &when, "mp3"),
             "Åsa_Ö_2026-06-23_1430.mp3",
             "Swedish letters survive as alphanumeric"
         );
         assert_eq!(
-            audio_filename("🙂", &when),
+            media_filename("🙂", &when, "mp3"),
             "uppläsning_2026-06-23_1430.mp3",
             "a name with nothing filename-safe falls back to a default"
         );
@@ -1250,6 +1322,95 @@ mod tests {
         assert!(
             matches!(manager.list_voices().await, Err(TtsError::MissingApiKey)),
             "an empty API key is reported as missing before any request"
+        );
+    }
+
+    /// Copyrighted music gets its own error, and any other rejection keeps its status.
+    #[test]
+    fn rejection_singles_out_copyrighted_music() {
+        let body = r#"{"detail":{"status":"copyrighted_material_detected"}}"#;
+        assert!(
+            matches!(rejection(400, body), TtsError::Copyrighted),
+            "the copyright status is recognized"
+        );
+        assert!(
+            matches!(
+                rejection(400, r#"{"detail":{"status":"invalid_uid"}}"#),
+                TtsError::Http { status: 400 }
+            ),
+            "other failures are reported by status"
+        );
+    }
+
+    /// Synthesis fails early without an API key, before any request is made.
+    #[tokio::test]
+    async fn synthesize_fails_early_without_an_api_key() {
+        let manager = TtsManager::new(TtsSettings::default());
+        assert!(
+            matches!(
+                manager.synthesize("hej", "voice", "eleven_v4").await,
+                Err(TtsError::MissingApiKey)
+            ),
+            "an empty API key is reported as missing before any request"
+        );
+    }
+
+    /// Starts a local server giving one request the raw HTTP `response`, and
+    /// returns its URL.
+    fn answering(response: &'static str) -> Option<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let address = listener.local_addr().ok()?;
+        drop(thread::spawn(move || {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut line = String::new();
+            // the headers end with an empty line, which is only a line break
+            while reader.read_line(&mut line)? > 2 {
+                line.clear();
+            }
+            stream.write_all(response.as_bytes())
+        }));
+        Some(format!("http://{address}"))
+    }
+
+    /// Only a successful response with a body counts as audio.
+    #[tokio::test]
+    async fn request_audio_checks_the_response() {
+        let manager = TtsManager::new(TtsSettings {
+            api_key: "key".to_owned(),
+            ..TtsSettings::default()
+        });
+        let success = answering("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nljud");
+        let empty = answering("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let failure = answering("HTTP/1.1 500 Error\r\nContent-Length: 3\r\n\r\nfel");
+        assert!(
+            success.is_some() && empty.is_some() && failure.is_some(),
+            "the local servers start"
+        );
+        let (Some(success_url), Some(empty_url), Some(failure_url)) = (success, empty, failure)
+        else {
+            return;
+        };
+        assert!(
+            manager
+                .request_audio(http().get(success_url))
+                .await
+                .is_ok_and(|audio| audio == b"ljud"),
+            "a successful body is returned as it is"
+        );
+        assert!(
+            matches!(
+                manager.request_audio(http().get(empty_url)).await,
+                Err(TtsError::EmptyAudio)
+            ),
+            "an empty body is not audio"
+        );
+        assert!(
+            matches!(
+                manager.request_audio(http().get(failure_url)).await,
+                Err(TtsError::Http { status: 500 })
+            ),
+            "a failure status is reported"
         );
     }
 

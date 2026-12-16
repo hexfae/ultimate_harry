@@ -2,6 +2,7 @@
 
 pub mod character;
 pub mod chat;
+pub mod dub;
 pub mod emoji;
 pub mod model;
 pub mod name;
@@ -13,6 +14,7 @@ pub mod voice;
 
 pub use character::character;
 pub use chat::chat;
+pub use dub::dub;
 pub use emoji::emoji;
 pub use model::model;
 pub use name::name;
@@ -52,6 +54,7 @@ pub fn commands() -> Vec<poise::Command<AppState, AppError>> {
     vec![
         character(),
         chat(),
+        dub(),
         emoji(),
         model(),
         pin_channel(),

@@ -75,6 +75,7 @@
             PATH=${
               pkgs.lib.makeBinPath [
                 pkgs.cargo-mutants
+                pkgs.ffmpeg-headless
                 rustToolchain
               ]
             }:$PATH \
@@ -223,11 +224,26 @@
               inherit cargoArtifacts;
               # checks.test runs them, and compiling the test harness would double every rebuild
               doCheck = false;
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.makeWrapper ];
+              postInstall = ''
+                wrapProgram $out/bin/harry \
+                  --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg-headless ]}
+              '';
             }
           );
           checks = {
             fmt = craneLib.cargoFmt { inherit (commonArgs) src; };
-            test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
+            test = craneLib.cargoTest (
+              commonArgs
+              // {
+                inherit cargoArtifacts;
+                nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
+                  # the http client panics when it finds no certificates
+                  pkgs.cacert
+                  pkgs.ffmpeg-headless
+                ];
+              }
+            );
             clippy = craneLib.cargoClippy (
               commonArgs
               // {
@@ -241,6 +257,7 @@
             inputsFrom = [ config.pre-commit.devShell ];
             packages = [
               pkgs.cargo-mutants
+              pkgs.ffmpeg-headless
               pkgs.just
             ];
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath commonArgs.buildInputs;

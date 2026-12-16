@@ -6,7 +6,7 @@ use crate::{
     error::{SendMessageSnafu, SendResponseSnafu},
     phrases, read_aloud,
     traits::SayEphemeral as _,
-    tts::{TtsError, TtsManager, TtsSettings, audio_filename, is_speakable},
+    tts::{TtsError, TtsManager, TtsSettings, is_speakable, media_filename},
     util::ellipsize,
 };
 use poise::{
@@ -80,7 +80,7 @@ pub async fn say(
 
     let attachment = CreateAttachment::bytes(
         synthesized.audio,
-        audio_filename(&voice, &read_aloud::requested_now()),
+        media_filename(&voice, &read_aloud::requested_now(), "mp3"),
     );
     let mut reply = CreateReply::default().attachment(attachment);
     if let Some(tagged) = tagged_spoiler(&synthesized.spoken, &original) {

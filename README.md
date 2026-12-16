@@ -18,6 +18,7 @@ limit)
 - TTS via ElevenLabs V4 API (V2 opt-in per voice)
 - Automatically adds ElevenLabs audio tags (e.g. `[laughs]`, `[angry]`)
 - User-installable TTS command, for doing TTS anywhere
+- Dubbing audio and video into a character's voice, via ElevenLabs Voice Changer V2
 - Text streaming (1s intervals, due to Discord's rate limits)
 - Fun statistics, per user/character
 - On models without vision/hearing, hand off to a capable model that describes
@@ -30,7 +31,8 @@ the image/audio, then passes the description back
 
 The only officially supported method of building is with
 [Nix](https://nixos.org/), however there aren't really any dependencies
-(besides the Rust toolchain). Linking does use the
+(besides the Rust toolchain, and `ffmpeg` on the `PATH` for `/dubba`, which the
+Nix package includes). Linking does use the
 [mold](https://github.com/rui314/mold) linker by default, though, so either use
 that or edit the [Cargo config](.cargo/config.toml).
 
@@ -80,6 +82,11 @@ Create, view, update, and delete characters with  `/gubbe
 characters with `/gubbe återuppliva`. Duplicate a character with `/gubbe klona`.
 Set a character's color (the strip of color on the left of the embed) with
 `/gubbe färg`.
+
+Replace the voice in an audio or video file with a character's voice using
+`/dubba`. The file can be in any format `ffmpeg` reads, up to five minutes long.
+Everyone in it gets the same voice, and music and sound effects are removed. The
+new voice sets its own pace, so it can drift from the picture in a video.
 
 Read some text via an ElevenLabs TTS voice with `/säg`. View fun statistics
 with `/statistik`. Set which name the bot prepends to your messages with `/namn`

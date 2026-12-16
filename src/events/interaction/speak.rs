@@ -7,7 +7,7 @@ use crate::{
     database::Database,
     error::SendResponseSnafu,
     models::{character::Character, history::History},
-    tts::{TtsManager, TtsSettings, audio_filename},
+    tts::{TtsManager, TtsSettings, media_filename},
 };
 use jiff::Zoned;
 use serenity::all::{
@@ -47,7 +47,8 @@ pub(super) async fn post_followup(
     character: &Character,
     requested_at: &Zoned,
 ) -> AppResult {
-    let attachment = CreateAttachment::bytes(audio, audio_filename(character.name(), requested_at));
+    let attachment =
+        CreateAttachment::bytes(audio, media_filename(character.name(), requested_at, "mp3"));
     interaction
         .create_followup(
             &ctx.http,
