@@ -27,7 +27,7 @@ const VOICE_CHANGER_URL_BASE: &str = "https://api.elevenlabs.io/v1/voice-changer
 /// target voice rather than from the original speaker.
 const VOICE_CHANGE_FIELDS: [(&str, &str); 5] = [
     ("model_id", "eleven_voice_changer_v2"),
-    ("remove_background_noise", "true"),
+    ("remove_background_noise", "false"),
     ("accent_strength", "1"),
     ("melody_strength", "1"),
     ("cadence_strength", "1"),
